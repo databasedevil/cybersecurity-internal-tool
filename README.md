@@ -74,20 +74,21 @@ Each entry under `config.sources.<alias>` supports:
 
 - `type` *(required)*: `"github"`, `"gitlab"`, `"raw"`, or `"git"`
 - `url` *(required)*: `https://` URL (`<= 2048` chars, no control characters, no embedded credentials, no `?` query string, no `#` fragment)
-- `redirectHosts` *(optional)*: array of bare hostnames (e.g. `["cdn.example.invalid"]`, `<= 253` chars, no scheme/port/path/wildcards) explicitly trusted as HTTPS redirect targets for `raw`, `github`, or `gitlab`
+- `redirectHosts` *(optional)*: array of bare hostnames (e.g. `["cdn.example.invalid"]`, `<= 253` chars, no scheme/port/path/wildcards) explicitly trusted as HTTPS **download-only** redirect/asset-link targets for `raw`, `github` `--asset`, or `gitlab` `--asset` (never used for metadata or `--path` fetches, and never sent Bearer tokens)
 - `username` *(optional, `git` sources only)*: HTTP Basic auth username (`^[A-Za-z0-9._-]{1,64}$`) paired with `--token-env` when authenticating `git` over HTTPS (defaults to `x-access-token` in `src/providers/git.mjs` when omitted)
 
-### Trusted Config & Explicit Redirect Trust
+### Trusted Config & Endpoint-Scoped Redirect / Credential Policy
 
 - **Treat `--config` as a trusted allowlist.** Only point `--config` at reviewed, version-controlled or administrator-approved configuration files; `config.sources` defines which external hosts and repositories are permitted.
 - **HTTPS only, no URL secrets:** Every `url` must use `https://` and must not include embedded credentials (`https://user:pass@...` or `https://user@...`), query strings (`?`), or fragments (`#`).
 - **No secrets in config or CLI arguments:** Secret keys (`token`, `secret`, `password`, `passwd`, `apiKey`, `api_key`, `auth`, `authorization`, `credentials`, `headers`, `privateKey`, `private_key`) are rejected in config files, and `--token` is rejected on the command line so secrets do not leak through shell history or process lists.
-- **Explicit redirect trust:** HTTP requests use manual redirect handling (`redirect: 'manual'`, up to `5` redirects). Redirects must stay on `https://` (downgrades to `http://` are refused) and target only allowlisted hosts:
-  - `raw`: configured source host + `redirectHosts`
-  - `github`: `api.github.com` (or `<origin>` for self-hosted GitHub Enterprise), plus `objects.githubusercontent.com` and `release-assets.githubusercontent.com` on `github.com`, + `redirectHosts`
-  - `gitlab`: configured source host + `redirectHosts`
-  - `git`: HTTP redirects are disabled (`http.followRedirects=false`)
-- **Cross-origin token isolation:** Any `--token-env` Bearer token is attached **only** when the request URL's `origin` matches the source's API/configured `credentialOrigin`; redirects to CDN hosts or `redirectHosts` drop the `Authorization` header.
+- **Endpoint-specific redirect trust:** HTTP requests use manual redirect handling (`redirect: 'manual'`, up to `5` redirects; auto-redirecting `fetch` implementations are refused with `UNEXPECTED_REDIRECT`). Redirects must stay on `https://` (downgrades fail with `INSECURE_REDIRECT`), match exact `host` (`hostname[:port]`, so port changes are refused), and pass the endpoint's policy:
+  - **Metadata (`getJson`/`getText`) and `--path` file downloads (`github`, `gitlab`):** redirects are **refused** (`UNEXPECTED_REDIRECT`), preventing repository or same-host endpoint pivots.
+  - **`raw`:** starts on `source.url.host`; redirects are allowed **only** to a different host in `redirectHosts` (`'download'` class — same-host path pivots and port changes fail with `REDIRECT_NOT_ALLOWED`).
+  - **`github`:** starts only on `api.github.com` (or `<origin>` for self-hosted GitHub Enterprise `/api/v3`). In `--asset` mode, the release asset URL must match `<repoBase>/releases/assets/<id>` (no query/fragment) and may redirect only to `objects.githubusercontent.com` / `release-assets.githubusercontent.com` (`github.com` only) or `redirectHosts` (excluding the API host; no same-host pivots).
+  - **`gitlab`:** starts on `<origin>/api/v4`. In `--asset` mode, release links must have no query/fragment and point either to an approved project endpoint on `origin` (`/<projectPath>/-/releases/<tag>/downloads/...`, `/<projectPath>/uploads/<32-hex>/<name>`, or `/api/v4/projects/<encoded>/packages/generic/...`) or to a `redirectHosts` host (other same-host URLs fail with `URL_NOT_ALLOWED`). Redirects are re-validated by the same policy.
+  - **`git`:** HTTP redirects are disabled (`http.followRedirects=false`).
+- **Endpoint-scoped credentials:** Any `--token-env` Bearer token is attached **only** when `url.origin === credentialOrigin` **and** the request is the initial endpoint or an `'endpoint'`-classified redirect (GitLab project-scoped asset endpoints). Redirects classified as `'download'` (`raw` `redirectHosts`, GitHub release CDNs, GitLab `redirectHosts`) drop `Authorization`, and GitLab asset links starting on `redirectHosts` receive no credentials.
 
 ## Private Tokens (`--token-env` Only)
 
@@ -105,13 +106,13 @@ Error messages and stdout responses are checked/redacted against the active toke
 The CLI ensures `<workspace>/staging/` exists before invoking the backend and passes the resolved `workspace` path to `fetchArtifact`:
 
 - `<workspace>/staging/<YYYYMMDDTHHMMSSZ>-<uuid>/<sanitized-filename>` — staged artifact written read-only (`0o444`, never executable); temporary `.work/` scratch directories are removed on completion or failure.
-- `<workspace>/manifest.jsonl` — append-only JSON Lines manifest written by the backend (`O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW`, mode `0o600`).
+- `<workspace>/manifest.jsonl` — JSON Lines manifest (mode `0o600`) updated atomically under `<workspace>/manifest.jsonl.lock` (`mkdir` lock, mode `0o700`, `20ms` retry polling until operation timeout): if `manifest.jsonl` exists, it is copied into `<lock>/manifest.jsonl`, the new entry is written and `fsync`ed, and `rename` replaces `manifest.jsonl` before removing the lock directory.
 
-**Trusted local workspace requirement:** `--workspace` must point to a trusted local directory owned and controlled by the operator. While the backend verifies that `staging` is a real directory (not a symlink), opens `manifest.jsonl` with `O_NOFOLLOW`, isolates each fetch in a unique `<id>/.work` directory, and sanitizes output filenames, do not point `--workspace` at shared multi-user directories (such as `/tmp`) or untrusted/attacker-writable paths where existing files or parent symlinks could interfere with staged output.
+**Trusted local workspace, lock costs & stale-lock precautions:** `--workspace` must point to a trusted local directory owned and controlled by the operator (do not use `/tmp` or untrusted/attacker-writable paths). The backend verifies that `staging` is a real directory (not a symlink) and `manifest.jsonl` (if present) is a regular file (`lstat`), isolates each fetch in `<id>/.work`, and sanitizes output filenames. Because each manifest update acquires `manifest.jsonl.lock` and copies the entire existing `manifest.jsonl` before `rename`, concurrent runs serialize and each update incurs `O(manifest size)` I/O and up to 2x manifest disk usage on a local filesystem. If a process is terminated hard (e.g. `SIGKILL` or power loss) while holding `manifest.jsonl.lock`, subsequent runs will block until `TIMEOUT` (`5 minutes`); before removing a leftover `manifest.jsonl.lock`, verify that no `fetch-artifact` process is actively running on that workspace (and check `<lock>/manifest.jsonl` if an interrupted update needs inspection).
 
 ## Manifest Fields (`manifest.jsonl`)
 
-On success, `fetchArtifact` appends one JSON object per line to `<workspace>/manifest.jsonl` (and the CLI prints it to `stdout`):
+On success, `fetchArtifact` records one JSON object per line in `<workspace>/manifest.jsonl` (and the CLI prints it to `stdout`):
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -120,14 +121,14 @@ On success, `fetchArtifact` appends one JSON object per line to `<workspace>/man
 | `fetchedAt` | `string` | ISO-8601 UTC timestamp |
 | `source` | `string` | Configured source alias |
 | `type` | `string` | `"github"`, `"gitlab"`, `"raw"`, or `"git"` |
-| `url` | `string` | Redacted source/API/asset URL (userinfo/fragment stripped; sensitive query params replaced with `REDACTED`) |
+| `url` | `string` | Query-free, fragment-free, credential-free canonical provenance URL (web blob/release URL for `github`, web blob or approved asset URL for `gitlab`, configured URL for `raw`/`git`) |
 | `ref` | `string \| null` | Requested ref (lowercased 40-hex SHA or tag), or `null` for `raw` |
 | `commit` | `string \| null` | Resolved 40-hex commit SHA, or `null` for `raw` |
 | `path` | `string \| null` | Repository-relative file path, or `null` for `raw` / `--asset` |
 | `asset` | `string \| null` | Release asset filename, or `null` unless `--asset` mode |
 | `sha256` | `string` | Computed lowercase 64-hex SHA-256 digest of the staged file |
 | `sha256Verified` | `boolean` | `true` when `--sha256` was supplied and matched; `false` when `--sha256` was omitted in `--path` mode |
-| `gitBlob` | `string \| null` | 40-hex Git blob SHA-1 verified from metadata/blob (`github`/`git` file, or `gitlab` file when `x-gitlab-blob-id` is returned), or `null` |
+| `gitBlob` | `string \| null` | 40-hex Git blob SHA-1 verified from repository metadata/content (`github` `--path`, `git`, and `gitlab` `--path` via `X-Gitlab-Blob-Id` or tree entry), or `null` |
 | `size` | `number` | Byte size of the staged file |
 | `localPath` | `string` | POSIX path relative to `--workspace` (e.g. `staging/<id>/<filename>`) |
 
@@ -155,12 +156,20 @@ export async function fetchArtifact({
 ## Practical Limitations
 
 - **SHA-1 Git commits only:** Only 40-character hex commit SHAs are supported; repositories using SHA-256 Git object format (64-hex commit SHAs) are not supported.
-- **No branch refs or floating `HEAD`:** Branch refs (`refs/heads/*`) and `HEAD` are rejected. Note that upstream tags can still be moved by a repository administrator; pinning a 40-hex commit SHA and/or `--sha256` gives stronger immutability guarantees.
-- **Single regular file or single release asset per run:** Directories, symlinks, and Git submodules/gitlinks are rejected; `--sha256` is optional in `--path` mode (where integrity falls back to HTTPS + Git blob SHA-1 unless `--sha256` is provided, recorded as `sha256Verified: false`).
+- **No branch refs, floating `HEAD`, or moved tags:** Branch refs (`refs/heads/*`) and `HEAD` are rejected. For tag refs on `github` and `gitlab`, the backend resolves the tag before downloading, cross-checks release target/commit SHAs (`REF_CONFLICT`), and re-resolves the tag afterward—failing with `REF_MOVED` and discarding the staged file if the tag moved mid-fetch. Because tags can still move between runs, pinning a 40-hex commit SHA and/or `--sha256` gives stronger immutability guarantees.
+- **Integrity verification & single regular file / release asset:** Directories, symlinks, symlink-resolved paths (`github` `meta.path !== path`), and Git submodules/gitlinks are rejected (`NOT_A_FILE`). In `--path` mode, `--sha256` is optional (`sha256Verified: false` when omitted), but repository integrity is always checked: `github` (nested tag peeling up to `5` levels) and `gitlab` require a verifiable 40-hex blob SHA-1 (`INTEGRITY_UNAVAILABLE` if missing without `--sha256`) and verify the downloaded blob SHA-1 (`BLOB_MISMATCH`) even if metadata omits size; `gitlab` also cross-checks `HEAD` headers (`X-Gitlab-Size`, `X-Gitlab-Blob-Id`, `X-Gitlab-Content-Sha256`, `X-Gitlab-File-Path`, `X-Gitlab-Commit-Id`); `git` enforces `fsckObjects`, `cat-file -s`, and blob SHA-1. Streaming downloads enforce declared/expected sizes (`SIZE_MISMATCH`) and byte caps (`TOO_LARGE`). In `--asset` mode, `--sha256` is required (`CHECKSUM_REQUIRED`), and `github` pre-checks any server-supplied `sha256:` asset digest.
+- **Git LFS pointers refused (`LFS_POINTER`):** Git LFS objects are not fetched. In `github` and `gitlab` `--path` mode, files `<= 1024` bytes matching the Git LFS pointer v1 header are rejected with `LFS_POINTER` unless `--sha256` is explicitly pinned to the pointer file's own digest.
 - **Fixed default resource bounds (`DEFAULT_LIMITS` in `src/fetch.mjs`):** `256 MiB` max artifact size, `4 MiB` max API JSON response, `1 GiB` max bare repo size for `git` fetches, `5` max HTTP redirects, and `5 minutes` total operation timeout (not overridden via CLI flags).
-- **Git server and self-hosted endpoint assumptions:** `git` fetches by 40-hex SHA require the remote Git server to allow fetching the requested commit SHA (`uploadpack.allowReachableSHA1InWant` / `allowAnySHA1InWant` / protocol v2); self-hosted `github` assumes `<origin>/api/v3` and self-managed `gitlab` assumes `<origin>/api/v4` at the host root.
-- **No query parameters in `raw` URLs:** Signed or query-based `raw` download URLs cannot be placed directly in `config.sources.<alias>.url`; they can only be reached via a redirect from a query-free HTTPS URL into an explicitly listed `redirectHosts` entry.
-- **Single-host manifest concurrency:** `manifest.jsonl` relies on single-write append calls without external file locks, assuming a trusted local filesystem rather than concurrent writes over networked filesystems.
+- **GitLab limitations:** Self-managed `gitlab` assumes `<origin>/api/v4` at the host root (subpath installations are not supported). Repo `--path` lookups paginate `/repository/tree` (`per_page=100`, up to `100` pages / `10,000` entries per directory; larger directories fail with `TOO_LARGE`). Release `--asset` links must be query/fragment-free and restricted to project release downloads, project uploads, generic packages, or `redirectHosts`, and lack server-side asset checksums in release metadata (making `--sha256` mandatory).
+- **Git server & GitHub Enterprise assumptions:** `git` fetches by 40-hex SHA require the remote Git server to allow fetching the requested commit SHA (`uploadpack.allowReachableSHA1InWant` / `allowAnySHA1InWant` / protocol v2); self-hosted `github` assumes `<origin>/api/v3`.
+- **No query parameters in source or GitLab asset URLs:** Signed or query-based `raw` download URLs cannot be placed directly in `config.sources.<alias>.url`; they can only be reached via a redirect from a query-free HTTPS URL into an explicitly listed `redirectHosts` entry.
+- **Local filesystem assumption for manifest locking:** `manifest.jsonl.lock` (`mkdir` + full-file `copyFile` + `rename`) assumes reliable local filesystem semantics rather than distributed/networked filesystems.
+
+### Key Backend Error Codes (`ArtifactFetchError.code`)
+
+- **Config, input & workspace:** `INVALID_CONFIG`, `INVALID_SOURCE`, `SOURCE_NOT_ALLOWED`, `INVALID_REQUEST`, `INVALID_REF`, `INVALID_PATH`, `INVALID_ASSET`, `INVALID_CHECKSUM`, `CHECKSUM_REQUIRED`, `INVALID_TOKEN`, `INVALID_WORKSPACE`, `MANIFEST_WRITE_FAILED`
+- **HTTP, policy & transport:** `INSECURE_URL`, `INSECURE_REDIRECT`, `HOST_NOT_ALLOWED`, `URL_NOT_ALLOWED`, `REDIRECT_NOT_ALLOWED`, `UNEXPECTED_REDIRECT`, `BAD_REDIRECT`, `TOO_MANY_REDIRECTS`, `UNAUTHORIZED`, `NOT_FOUND`, `HTTP_ERROR`, `NETWORK_ERROR`, `BAD_RESPONSE`, `TIMEOUT`, `TOO_LARGE`
+- **Integrity, refs & Git:** `CHECKSUM_MISMATCH`, `SIZE_MISMATCH`, `BLOB_MISMATCH`, `INTEGRITY_UNAVAILABLE`, `LFS_POINTER`, `NOT_A_FILE`, `ASSET_NOT_FOUND`, `REF_NOT_FOUND`, `REF_NOT_COMMIT`, `REF_MISMATCH`, `REF_CONFLICT`, `REF_MOVED`, `GIT_FETCH_FAILED`, `GIT_ERROR`
 
 ## Offline Examples (Inert)
 
