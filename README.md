@@ -11,6 +11,22 @@ Dependency-free Node.js 22+ ESM CLI (`fetch-artifact`) for fetching and verifyin
 - Backend implementation at `src/fetch.mjs` (relative to `bin/fetch-artifact.mjs`: `../src/fetch.mjs`)
 - **Git CLI prerequisite (for `git` sources):** Using `"type": "git"` requires a `git` executable installed and available on `PATH`. The backend invokes `git` directly without a shell (`shell: false`) using HTTPS transport only (`protocol.allow=never`, `protocol.https.allow=always`, `http.followRedirects=false`, no hooks, no checkout). `github`, `gitlab`, and `raw` sources use Node's built-in `fetch` and do not require `git`.
 
+## Native desktop app
+
+Install stable Rust with Cargo and a native linker. Keep Node.js 22+ on `PATH` at runtime and retain the repository at its build location. The Rust interface uses the existing Node fetcher. Git sources also require Git on `PATH`.
+
+From the repository root, run
+
+```sh
+cargo run --locked --manifest-path desktop/Cargo.toml
+```
+
+The app starts with the inert example configuration and the repository's `workspace/` directory. Choose a reviewed JSON configuration and a trusted workspace under **Sources and workspace** on narrow windows or in the left sidebar on wider windows. Reload after editing a configuration. Selecting a different source clears the form, including the token variable name.
+
+Choose a file or release asset where supported. Enter only the environment variable name for private access. **Fetch artifact** stages the file without opening or executing it. Expand a **History** entry to inspect its recorded digest, verification status and provenance. History shows successful manifest entries for the selected workspace.
+
+Run desktop tests with `cargo test --locked --manifest-path desktop/Cargo.toml`.
+
 ## CLI Usage
 
 ```sh
