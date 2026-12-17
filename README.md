@@ -21,9 +21,9 @@ From the repository root, run
 cargo run --locked --manifest-path desktop/Cargo.toml
 ```
 
-The app starts with the inert example configuration and the repository's `workspace/` directory. Choose a reviewed JSON configuration and a trusted workspace under **Sources and workspace** on narrow windows or in the left sidebar on wider windows. Reload after editing a configuration. Selecting a different source clears the form, including the token variable name.
+The app starts with the inert example configuration and the repository's `workspace/` directory. Choose a reviewed JSON configuration and a trusted workspace under **Sources and workspace** on narrow windows or in the left sidebar on wider windows. Each fetch checks the configuration against the SHA-256 digest captured when the sources were loaded. If the file changes, review it and click **Reload** before fetching again. Reloading or selecting a different source clears the form, including the token variable name.
 
-Choose a file or release asset where supported. Enter only the environment variable name for private access. **Fetch artifact** stages the file without opening or executing it. Expand a **History** entry to inspect its recorded digest, verification status and provenance. History shows successful manifest entries for the selected workspace.
+Choose a file or release asset where supported. Enter only the environment variable name for private access. **Fetch artifact** stages the file without opening or executing it. Expand a **History** entry to inspect its recorded digest, verification status and provenance. History shows successful manifest entries for the selected workspace. Verification reflects the file at fetch time. History does not recheck the current file on disk.
 
 Run desktop tests with `cargo test --locked --manifest-path desktop/Cargo.toml`.
 

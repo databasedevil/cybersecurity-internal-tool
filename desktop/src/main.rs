@@ -75,6 +75,12 @@ struct App {
 impl App {
     fn select(&mut self, source: String) {
         self.req = Request {
+            config_sha256: self
+                .sources
+                .iter()
+                .find(|s| s.alias == source)
+                .map(|s| s.config_sha256.clone())
+                .unwrap_or_default(),
             source,
             config: self.req.config.clone(),
             workspace: self.req.workspace.clone(),
@@ -83,16 +89,42 @@ impl App {
         self.release = false;
         self.result = None;
     }
+    fn load_sources(&mut self, list: Vec<Source>) {
+        self.sources = list;
+        self.select(
+            self.sources
+                .first()
+                .map(|s| s.alias.clone())
+                .unwrap_or_default(),
+        );
+        self.config_error = self
+            .sources
+            .is_empty()
+            .then(|| "No sources in this configuration.".into());
+    }
     fn start(&mut self, job: Job) {
         if self.worker.is_some() {
             return;
         }
         if matches!(job, Job::Reload) {
-            self.select(String::new());
             self.sources.clear();
+            self.select(String::new());
             self.config_error = None;
         }
         if matches!(job, Job::Fetch) {
+            let digest = &self.req.config_sha256;
+            if digest.len() != 64
+                || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+                || !self
+                    .sources
+                    .iter()
+                    .any(|s| s.alias == self.req.source && s.config_sha256 == *digest)
+            {
+                self.result = Some(Err(
+                    "Reload the source configuration before fetching.".into()
+                ));
+                return;
+            }
             self.result = None
         }
         self.history_error = None;
@@ -127,14 +159,7 @@ impl App {
             return;
         };
         match out.sources {
-            Some(Ok(list)) => {
-                if let Some(first) = list.first() {
-                    self.select(first.alias.clone());
-                } else {
-                    self.config_error = Some("No sources in this configuration.".into())
-                }
-                self.sources = list;
-            }
+            Some(Ok(list)) => self.load_sources(list),
             Some(Err(e)) => self.config_error = Some(e),
             None => {}
         }
@@ -482,6 +507,31 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reload_and_selection_bind_fetch_to_the_loaded_digest() {
+        let source = |alias: &str, digest: &str| Source {
+            alias: alias.into(),
+            kind: "raw".into(),
+            url: "https://example.invalid".into(),
+            config_sha256: digest.repeat(64),
+        };
+        let mut app = App::default();
+        app.load_sources(vec![source("one", "a"), source("two", "b")]);
+        assert_eq!(app.req.source, "one");
+        assert_eq!(app.req.config_sha256, "a".repeat(64));
+        app.select("two".into());
+        assert_eq!(app.req.config_sha256, "b".repeat(64));
+        app.req.token_env = "PRIVATE_TOKEN".into();
+        app.load_sources(vec![source("two", "c")]);
+        assert!(app.req.token_env.is_empty());
+        assert_eq!(app.req.config_sha256, "c".repeat(64));
+        app.req.config_sha256 = "b".repeat(64);
+        app.start(Job::Fetch);
+        assert!(app.worker.is_none() && matches!(app.result, Some(Err(_))));
+        app.load_sources(vec![source("two", "")]);
+        app.start(Job::Fetch);
+        assert!(app.worker.is_none() && matches!(app.result, Some(Err(_))));
+    }
     #[test]
     fn changing_source_clears_sensitive_and_artifact_fields() {
         let mut app = App::default();
