@@ -13,6 +13,30 @@ Dependency-free Node.js 22+ ESM CLI (`fetch-artifact`) for fetching and verifyin
 
 ## Native desktop app
 
+### Standalone Windows x64
+
+Copy `artifact-fetcher.exe` to the destination PC and double-click it. The executable includes Node.js, MinGit and the CLI. It needs no checkout or separate runtime installation. On first launch it creates `%LOCALAPPDATA%\ArtifactFetcher\sources.json` from the example without overwriting an existing file. Edit it to list reviewed sources and click **Reload**. The default workspace is `%LOCALAPPDATA%\ArtifactFetcher\workspace`.
+
+A background worker extracts the runtime once per process. Normal shutdown waits for active work before removing that process's runtime. Forced termination may leave temporary files. The extracted runtime includes `NODE-LICENSE.txt`, `mingit/LICENSE.txt` and component notices under `mingit/ucrt64/share/licenses/`.
+
+To check a copy offline, run this PowerShell command from its directory. Exit code 0 means the bundled versions, example configuration and CLI rejection of a raw fetch without a checksum passed. Exit code 1 means a check failed. No window opens.
+
+```powershell
+(Start-Process -FilePath .\artifact-fetcher.exe -ArgumentList '--self-test' -Wait -PassThru).ExitCode
+```
+
+To build with stable Rust and a native linker on Windows x64, put [MinGit 2.56.1.2](https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip) in the bundle directory as `mingit.zip` and the [Node license](https://raw.githubusercontent.com/nodejs/node/v26.13.1/LICENSE) as `NODE-LICENSE.txt`. Point `FETCHER_NODE_EXE` at the official [Node.js 26.13.1 Windows x64 executable](https://nodejs.org/dist/v26.13.1/win-x64/node.exe). Adjust the paths and run from the repository root.
+
+```powershell
+$env:FETCHER_BUNDLE_DIR = 'C:\build\bundle'
+$env:FETCHER_NODE_EXE = 'C:\build\node.exe'
+cargo build --locked --release --features standalone --manifest-path desktop/Cargo.toml
+```
+
+The default output is `desktop\target\release\artifact-fetcher.exe`.
+
+### Development build
+
 Install stable Rust with Cargo and a native linker. Keep Node.js 22+ on `PATH` at runtime and retain the repository at its build location. The Rust interface uses the existing Node fetcher. Git sources also require Git on `PATH`.
 
 From the repository root, run

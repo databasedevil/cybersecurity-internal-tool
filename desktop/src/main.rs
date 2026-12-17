@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod bridge;
+#[cfg(feature = "standalone")]
+mod runtime;
 use bridge::{Request, Source};
 use eframe::egui::{self, Color32 as Color, RichText, Ui};
 use serde_json::Value;
@@ -11,6 +13,15 @@ const PANEL: Color = Color::from_rgb(28, 33, 39);
 const ERROR: Color = Color::from_rgb(255, 151, 143);
 
 fn main() -> eframe::Result {
+    #[cfg(feature = "standalone")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--self-test")
+    {
+        let result = thread::spawn(bridge::self_test).join();
+        runtime::cleanup();
+        std::process::exit(if matches!(result, Ok(Ok(()))) { 0 } else { 1 });
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100., 800.])
@@ -37,14 +48,61 @@ fn main() -> eframe::Result {
                     .unwrap()
                     .size = 15.;
             });
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
             let mut app = App::default();
-            app.req.config = root.join("sources.example.json").display().to_string();
-            app.req.workspace = root.join("workspace").display().to_string();
+            #[cfg(not(feature = "standalone"))]
+            {
+                let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+                app.req.config = root.join("sources.example.json").display().to_string();
+                app.req.workspace = root.join("workspace").display().to_string();
+            }
+            #[cfg(feature = "standalone")]
+            if let Err(err) = initialize_data(&mut app.req) {
+                app.config_error = Some(format!("Cannot initialize user data: {err}"));
+                return Ok(Box::new(app));
+            }
             app.start(Job::Reload);
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(feature = "standalone")]
+fn initialize_data(req: &mut Request) -> std::io::Result<()> {
+    use std::{
+        fs,
+        io::{Error, ErrorKind, Write},
+        path::PathBuf,
+    };
+    let data = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "LOCALAPPDATA must be an absolute path",
+            )
+        })?
+        .join("ArtifactFetcher");
+    let config = data.join("sources.json");
+    req.config = config.display().to_string();
+    req.workspace = data.join("workspace").display().to_string();
+    fs::create_dir_all(&data)?;
+    match fs::File::create_new(config) {
+        Ok(mut file) => file.write_all(include_bytes!("../../sources.example.json")),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(all(feature = "standalone", not(test)))]
+impl Drop for App {
+    fn drop(&mut self) {
+        // The worker may still be extracting or running the CLI when the window closes.
+        if let Some((_, worker)) = self.worker.take() {
+            let _ = worker.join();
+        }
+        runtime::cleanup();
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -1,9 +1,9 @@
 //! Bridge from the native desktop GUI to the trusted Node CLI (`bin/fetch-artifact.mjs`).
 //!
 //! Safety properties:
-//! - The CLI and its validation module are resolved from this crate's own source location
-//!   (`env!("CARGO_MANIFEST_DIR")`'s parent), never from user input or the working directory.
-//! - `node` is resolved from absolute `PATH` entries only and launched through `std::process::Command`
+//! - Standalone builds use the extracted CLI, Node and MinGit. Development builds use
+//!   the build-time repository and resolve Node from absolute PATH entries only.
+//! - Node is launched through `std::process::Command`
 //!   with an argv vector: no shell, no string interpolation into a command line. Every option is passed
 //!   in `--name=value` form so a value starting with `-` can never be read as another option.
 //! - On Windows the child gets `CREATE_NO_WINDOW`, so no console window flashes up.
@@ -97,7 +97,7 @@ pub fn sources(config: &str) -> Result<Vec<Source>, String> {
             validator.display()
         ));
     }
-    let mut cmd = node_command(&node, &root);
+    let mut cmd = node_command(&node, &root)?;
     cmd.arg("--input-type=module")
         .arg("--eval")
         .arg(SOURCES_SCRIPT)
@@ -120,7 +120,7 @@ pub fn fetch(req: Request) -> Result<Value, String> {
     let token = token.as_deref();
     let root = repo_root()?;
     let node = find_node()?;
-    let mut cmd = node_command(&node, &root);
+    let mut cmd = node_command(&node, &root)?;
     cmd.arg(cli_path(&root))
         .args(&args)
         .env(EXPECTED_CONFIG_SHA256_ENV, &digest);
@@ -248,6 +248,7 @@ try {
 "#;
 
 /// The repository root: the parent of this crate's directory, fixed at build time.
+#[cfg(not(feature = "standalone"))]
 fn repo_root() -> Result<PathBuf, String> {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = crate_dir
@@ -265,6 +266,7 @@ fn cli_path(root: &Path) -> PathBuf {
 }
 
 /// Finds `node` in absolute `PATH` entries only (a relative entry would resolve against the cwd).
+#[cfg(not(feature = "standalone"))]
 fn find_node() -> Result<PathBuf, String> {
     let name = if cfg!(windows) { "node.exe" } else { "node" };
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -275,8 +277,96 @@ fn find_node() -> Result<PathBuf, String> {
         .ok_or_else(|| "Node.js 22+ was not found on PATH".to_string())
 }
 
-fn node_command(node: &Path, root: &Path) -> Command {
+#[cfg(feature = "standalone")]
+fn repo_root() -> Result<PathBuf, String> {
+    let root = crate::runtime::root()?;
+    if !root.is_absolute()
+        || !cli_path(&root).is_file()
+        || !root.join("mingit/cmd/git.exe").is_file()
+    {
+        return Err("Incomplete standalone runtime".into());
+    }
+    Ok(root)
+}
+
+#[cfg(feature = "standalone")]
+fn find_node() -> Result<PathBuf, String> {
+    let node = repo_root()?.join("node.exe");
+    if !node.is_file() {
+        return Err("Bundled Node.js is missing".into());
+    }
+    Ok(node)
+}
+
+#[cfg(feature = "standalone")]
+fn configure_runtime(cmd: &mut Command, root: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut buffer = [0u16; 32768];
+    // SAFETY: the writable buffer contains size UTF-16 code units.
+    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err("Cannot locate Windows system directory".into());
+    }
+    let system = PathBuf::from(OsString::from_wide(&buffer[..len]));
+    let windows = system.parent().ok_or("Invalid Windows system directory")?;
+    let git = root.join("mingit/cmd");
+    // Node splits PATH at semicolons even inside quoted entries.
+    if git.to_string_lossy().contains(';') || system.to_string_lossy().contains(';') {
+        return Err("Runtime and Windows paths must not contain semicolons".into());
+    }
+    cmd.env(
+        "PATH",
+        std::env::join_paths([git.as_path(), &system, windows]).map_err(|e| e.to_string())?,
+    )
+    .env("SystemRoot", windows)
+    .env("windir", windows);
+    Ok(())
+}
+
+#[cfg(feature = "standalone")]
+pub fn self_test() -> Result<(), String> {
+    let root = repo_root()?;
+    for (exe, expected) in [
+        (find_node()?, "v26.13.1"),
+        (
+            root.join("mingit/cmd/git.exe"),
+            "git version 2.56.1.windows.2",
+        ),
+    ] {
+        let mut cmd = node_command(&exe, &root)?;
+        cmd.arg("--version");
+        let out = run(cmd, SOURCES_TIMEOUT)?;
+        if out.code != Some(0) || out.stdout.trim() != expected {
+            return Err(format!("Expected {expected}"));
+        }
+    }
+    let config = root.join("sources.example.json").display().to_string();
+    let raw = sources(&config)?
+        .into_iter()
+        .find(|s| s.kind == "raw")
+        .ok_or("Missing raw example")?;
+    let workspace = root.join("self-test-workspace");
+    let result = fetch(Request {
+        config,
+        config_sha256: raw.config_sha256,
+        source: raw.alias,
+        workspace: workspace.display().to_string(),
+        ..Default::default()
+    });
+    if !matches!(result, Err(err) if err.contains("sha256")) || workspace.exists() {
+        return Err("Expected offline checksum rejection".into());
+    }
+    Ok(())
+}
+
+fn node_command(node: &Path, root: &Path) -> Result<Command, String> {
     let mut cmd = Command::new(node);
+    #[cfg(feature = "standalone")]
+    configure_runtime(&mut cmd, root)?;
     cmd.current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -295,7 +385,7 @@ fn node_command(node: &Path, root: &Path) -> Command {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd
+    Ok(cmd)
 }
 
 #[derive(Debug)]
@@ -1164,7 +1254,7 @@ mod tests {
             return;
         }
         let root = repo_root().unwrap();
-        let mut cmd = node_command(&find_node().unwrap(), &root);
+        let mut cmd = node_command(&find_node().unwrap(), &root).unwrap();
         // The child exits at once but leaves a grandchild holding its stdout and stderr for a while.
         cmd.arg("--eval").arg(
             "require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 6000)'], \
@@ -1180,7 +1270,7 @@ mod tests {
         );
 
         // A child that closes its pipes normally is read in full.
-        let mut cmd = node_command(&find_node().unwrap(), &root);
+        let mut cmd = node_command(&find_node().unwrap(), &root).unwrap();
         cmd.arg("--eval")
             .arg("process.stdout.write('ok'); process.stderr.write('warn');");
         let out = run_with(cmd, Duration::from_secs(30), Duration::from_secs(5)).unwrap();
