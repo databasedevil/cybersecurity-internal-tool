@@ -566,10 +566,18 @@ describe('resolveTokenFromEnv & redactSecret', () => {
     assert.equal(resolveTokenFromEnv({ tokenEnv: undefined, env }), undefined);
   });
 
-  it('resolves and validates explicit --token-env only', () => {
-    const env = { ARTIFACT_TOKEN: 'generic-secret', GITHUB_TOKEN: 'gh-secret', CUSTOM: '  c-secret  ' };
+  it('resolves and validates explicit --token-env only, including short tokens', () => {
+    const env = {
+      ARTIFACT_TOKEN: 'generic-secret',
+      GITHUB_TOKEN: 'gh-secret',
+      CUSTOM: '  c-secret  ',
+      SHORT_ONE: 'z',
+      SHORT_THREE: '  xyz  ',
+    };
     assert.equal(resolveTokenFromEnv({ tokenEnv: 'CUSTOM', env }), 'c-secret');
     assert.equal(resolveTokenFromEnv({ tokenEnv: 'GITHUB_TOKEN', env }), 'gh-secret');
+    assert.equal(resolveTokenFromEnv({ tokenEnv: 'SHORT_ONE', env }), 'z');
+    assert.equal(resolveTokenFromEnv({ tokenEnv: 'SHORT_THREE', env }), 'xyz');
     assert.throws(
       () => resolveTokenFromEnv({ tokenEnv: 'MISSING_VAR', env }),
       /unset or empty/
@@ -580,7 +588,12 @@ describe('resolveTokenFromEnv & redactSecret', () => {
     );
   });
 
-  it('redacts secret occurrences from text', () => {
+  it('redacts every non-empty secret occurrence from text, including 1-3 character tokens', () => {
     assert.equal(redactSecret('HTTP 401 with token super-secret-val', 'super-secret-val'), 'HTTP 401 with token [REDACTED]');
+    assert.equal(redactSecret('token z failed (z)', 'z'), 'token [REDACTED] failed ([REDACTED])');
+    assert.equal(redactSecret('token ab rejected: ab', 'ab'), 'token [REDACTED] rejected: [REDACTED]');
+    assert.equal(redactSecret('token xyz rejected', 'xyz'), 'token [REDACTED] rejected');
+    assert.equal(redactSecret('unchanged diagnostics', ''), 'unchanged diagnostics');
+    assert.equal(redactSecret('unchanged diagnostics', undefined), 'unchanged diagnostics');
   });
 });

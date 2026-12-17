@@ -644,14 +644,15 @@ export function resolveTokenFromEnv({ tokenEnv, env = process.env }) {
 }
 
 /**
- * Redacts a secret token from text before writing diagnostics.
+ * Redacts every occurrence of a non-empty secret token (including 1-3 character tokens)
+ * from text before writing diagnostics.
  * @param {string} text
  * @param {string | undefined} secret
  * @returns {string}
  */
 export function redactSecret(text, secret) {
-  if (!secret || secret.length < 4) {
+  if (typeof secret !== 'string' || secret.length === 0) {
     return text;
   }
-  return text.split(secret).join('[REDACTED]');
+  return String(text).split(secret).join('[REDACTED]');
 }

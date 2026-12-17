@@ -234,8 +234,11 @@ export async function runCli(argv, io = {}) {
       throw new Error('Backend fetchArtifact() returned a value that did not serialize to JSON.');
     }
 
-    if (token && token.length >= 4 && serialized.includes(token)) {
-      throw new Error('Refusing to output backend response containing the configured secret token.');
+    if (token) {
+      const jsonEscapedToken = JSON.stringify(token).slice(1, -1);
+      if (serialized.includes(token) || serialized.includes(jsonEscapedToken)) {
+        throw new Error('Refusing to output backend response containing the configured secret token.');
+      }
     }
 
     stdout.write(`${serialized}\n`);

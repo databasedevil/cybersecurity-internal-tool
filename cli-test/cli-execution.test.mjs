@@ -423,4 +423,87 @@ describe('CLI end-to-end execution with isolated temporary mock backend', () => 
     assert.equal(undefRes.code, 1);
     assert.match(undefRes.stderr, /returned undefined/);
   });
+
+  it('redacts short 1-3 character tokens in errors and refuses returned JSON containing them', async () => {
+    const ws = path.join(tmpRoot, 'ws-short-token');
+
+    for (const shortSecret of ['z', 'k9', 'xyz', 'a"b']) {
+      const env = {
+        PATH: process.env.PATH,
+        SYSTEMROOT: process.env.SYSTEMROOT,
+        SHORT_TOKEN: shortSecret,
+      };
+
+      const errRes = await runNode(
+        tmpCli,
+        [
+          '-c',
+          'sources.example.json',
+          '-w',
+          ws,
+          '-s',
+          'example-github',
+          '-p',
+          'trigger-error-leak',
+          '-r',
+          'v1.0.0',
+          '--token-env',
+          'SHORT_TOKEN',
+        ],
+        { cwd: tmpRoot, env }
+      );
+      assert.equal(errRes.code, 1);
+      assert.equal(errRes.stderr.includes(shortSecret), false);
+      assert.match(errRes.stderr, /\[REDACTED\]/);
+
+      const leakRes = await runNode(
+        tmpCli,
+        [
+          '-c',
+          'sources.example.json',
+          '-w',
+          ws,
+          '-s',
+          'example-github',
+          '-p',
+          'trigger-return-leak',
+          '-r',
+          'v1.0.0',
+          '--token-env',
+          'SHORT_TOKEN',
+        ],
+        { cwd: tmpRoot, env }
+      );
+      assert.equal(leakRes.code, 1);
+      assert.equal(leakRes.stdout, '');
+      assert.equal(leakRes.stderr.includes(shortSecret), false);
+      assert.match(leakRes.stderr, /Refusing to output backend response/);
+    }
+
+    // Conservative rejection when a short token happens to match benign JSON metadata (e.g. ref 'v1.0.0')
+    const conservativeRes = await runNode(
+      tmpCli,
+      [
+        '-c',
+        'sources.example.json',
+        '-w',
+        ws,
+        '-s',
+        'example-github',
+        '-p',
+        'rules/default.yaml',
+        '-r',
+        'v1.0.0',
+        '--token-env',
+        'SHORT_TOKEN',
+      ],
+      {
+        cwd: tmpRoot,
+        env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, SHORT_TOKEN: 'v1' },
+      }
+    );
+    assert.equal(conservativeRes.code, 1);
+    assert.equal(conservativeRes.stdout, '');
+    assert.match(conservativeRes.stderr, /Refusing to output backend response/);
+  });
 });
