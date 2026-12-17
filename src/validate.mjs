@@ -5,6 +5,9 @@ export const SOURCE_TYPES = new Set(['github', 'gitlab', 'raw', 'git']);
 const ALIAS_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const URL_SEGMENT_RE = /^[A-Za-z0-9_.~-]+$/;
 const HOSTNAME_RE = /^[A-Za-z0-9.-]+$/;
+// Symbolic refs git resolves outside refs/tags; matched case-insensitively (as the CLI does, and as
+// case-insensitive filesystems resolve them).
+const FORBIDDEN_REF_NAMES = new Set(['HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'MERGE_HEAD', 'CHERRY_PICK_HEAD']);
 
 /** Parse an https URL that must carry no credentials, query or fragment. */
 export function parseHttpsUrl(value, what, { allowQuery = false } = {}) {
@@ -101,8 +104,8 @@ export function parseRef(ref) {
     !ref.endsWith('.') &&
     !ref.endsWith('.lock') &&
     !ref.split('/').some((s) => s.startsWith('.') || s.endsWith('.lock')) &&
-    !/^refs\//.test(ref) &&
-    ref !== 'HEAD';
+    !/^refs\//i.test(ref) &&
+    !FORBIDDEN_REF_NAMES.has(ref.toUpperCase());
   if (!ok) fail('INVALID_REF', 'ref must be a full commit SHA or a plain tag name');
   return { kind: 'tag', value: ref };
 }

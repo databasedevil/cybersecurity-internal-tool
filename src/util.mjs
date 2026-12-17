@@ -41,14 +41,20 @@ export function redactUrl(input) {
   return u.toString();
 }
 
-/** Remove every occurrence of the given secrets (and their common encodings) from text. */
+/**
+ * Remove every occurrence of the given secrets (and their common encodings) from text. Every non-empty
+ * secret is redacted however short: a 1-3 character token is still a credential, and an over-redacted
+ * diagnostic is preferable to a leaked one. Longer variants go first so a short secret cannot split a
+ * longer encoding and leave part of it readable.
+ */
 export function redactSecrets(text, secrets) {
   let out = String(text);
+  const variants = new Set();
   for (const s of secrets) {
-    if (typeof s !== 'string' || s.length < 4) continue;
-    const variants = new Set([s, encodeURIComponent(s), Buffer.from(s).toString('base64')]);
-    for (const v of variants) out = out.split(v).join('[REDACTED]');
+    if (typeof s !== 'string' || s.length === 0) continue;
+    for (const v of [s, encodeURIComponent(s), Buffer.from(s).toString('base64')]) if (v) variants.add(v);
   }
+  for (const v of [...variants].sort((a, b) => b.length - a.length)) out = out.split(v).join('[REDACTED]');
   return out;
 }
 

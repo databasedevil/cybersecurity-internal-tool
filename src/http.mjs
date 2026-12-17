@@ -39,13 +39,27 @@ async function discard(res) {
   }
 }
 
-/** Default download policy (used by raw sources): only a different host that is explicitly allowlisted. */
+/** Lower-case hostname of a `host` value (strips a `:port`; keeps IPv6 brackets). */
+export function hostnameOf(host) {
+  const h = String(host).toLowerCase();
+  const m = /^(\[[^\]]*\]|[^:]*)(?::\d*)?$/.exec(h);
+  return m ? m[1] : h;
+}
+
+/**
+ * Trusted download hosts minus every entry naming the same hostname as one of `endpoints` (URLs or host
+ * values). A bare allowlisted hostname must never re-admit a configured endpoint on another port
+ * (e.g. source on :8443, redirect to :443); distinct CDN hostnames are kept.
+ */
+export function excludeEndpointHostnames(hosts, ...endpoints) {
+  const names = new Set(endpoints.map((e) => hostnameOf(e instanceof URL ? e.host : e)));
+  return new Set([...hosts].map((h) => h.toLowerCase()).filter((h) => !names.has(hostnameOf(h))));
+}
+
+/** Default download policy (used by raw sources): only a different hostname that is explicitly allowlisted. */
 export function trustedHostRedirects(start, hosts) {
-  const startHost = start.host.toLowerCase();
-  return (next) => {
-    const h = next.host.toLowerCase();
-    return h !== startHost && hosts.has(h) ? 'download' : false;
-  };
+  const trusted = excludeEndpointHostnames(hosts, start);
+  return (next) => (trusted.has(next.host.toLowerCase()) ? 'download' : false);
 }
 
 /**
@@ -59,6 +73,9 @@ export async function request(url, ctx, { method = 'GET', headers = {}, followRe
   assertStart(start, ctx);
   let current = start;
   let approved = true;
+  // hostname -> exact host (port included) used on this request chain. A hop that reuses a hostname on a
+  // different port is a different endpoint and is refused whatever the redirect policy says.
+  const seen = new Map([[hostnameOf(start.host), start.host.toLowerCase()]]);
   for (let hop = 0; ; hop++) {
     const h = new Headers(headers);
     h.set('user-agent', USER_AGENT);
@@ -92,12 +109,18 @@ export async function request(url, ctx, { method = 'GET', headers = {}, followRe
       }
       next.hash = '';
       assertSafeUrl(next, 'INSECURE_REDIRECT');
+      const nextHost = next.host.toLowerCase();
+      const prior = seen.get(hostnameOf(nextHost));
+      if (prior !== undefined && prior !== nextHost) {
+        fail('HOST_NOT_ALLOWED', `redirect to ${redactUrl(next)} changes the port of an endpoint already used`);
+      }
       const cls = followRedirect(next, current);
       if (cls !== 'endpoint' && cls !== 'download') {
         const sameHost = next.host.toLowerCase() === current.host.toLowerCase() || next.host.toLowerCase() === start.host.toLowerCase();
         fail(sameHost ? 'REDIRECT_NOT_ALLOWED' : 'HOST_NOT_ALLOWED', `redirect to ${redactUrl(next)} is not allowed`);
       }
       approved = cls === 'endpoint';
+      seen.set(hostnameOf(nextHost), nextHost);
       current = next;
       if (res.status === 303 && method !== 'HEAD') method = 'GET';
       continue;
@@ -174,6 +197,7 @@ export async function streamToFile(source, filePath, { maxBytes, expectedSize = 
       let off = 0;
       while (off < buf.length) {
         const { bytesWritten } = await fh.write(buf, off, buf.length - off);
+        if (!Number.isSafeInteger(bytesWritten) || bytesWritten <= 0) fail('WRITE_FAILED', 'write to the staging file made no progress');
         off += bytesWritten;
       }
     }

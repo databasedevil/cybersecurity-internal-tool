@@ -120,9 +120,16 @@ async function appendManifest(root, entry, signal) {
       if (err.code !== 'ENOENT') throw err;
     });
     if (st && !st.isFile()) fail('INVALID_WORKSPACE', 'manifest.jsonl must be a regular file');
-    if (st) await copyFile(file, pending, constants.COPYFILE_EXCL);
+    if (st) {
+      await copyFile(file, pending, constants.COPYFILE_EXCL);
+      // copyFile carries the source mode (e.g. 0644, or read-only on Windows, where chmod only toggles the
+      // read-only attribute): restrict it before anything is appended or the copy is published.
+      await chmod(pending, 0o600);
+    }
     const fh = await open(pending, 'a', 0o600);
     try {
+      // open() applies its mode only on creation and subject to umask: pin 0600 on the handle as well.
+      await fh.chmod(0o600);
       const line = Buffer.from(JSON.stringify(entry) + '\n');
       for (let offset = 0; offset < line.length;) {
         const { bytesWritten } = await fh.write(line, offset, line.length - offset);
@@ -134,6 +141,8 @@ async function appendManifest(root, entry, signal) {
       await fh.close();
     }
     signal.throwIfAborted();
+    // Windows refuses to replace a read-only file by rename; the old manifest is being superseded anyway.
+    if (st && process.platform === 'win32') await chmod(file, 0o600);
     await rename(pending, file);
   } finally {
     // A cleanup error after publication must never cause removal of the recorded artifact.

@@ -1,5 +1,5 @@
 // GitLab (gitlab.com or self-managed at the host root) via REST API v4.
-import { downloadToFile, getJson, request, verifyRepoBlob } from '../http.mjs';
+import { downloadToFile, excludeEndpointHostnames, getJson, hostnameOf, request, verifyRepoBlob } from '../http.mjs';
 import { fail, SHA1_HEX, SHA256_HEX } from '../util.mjs';
 
 const TREE_PAGE = 100;
@@ -9,8 +9,8 @@ const encPath = (p) => p.split('/').map(encodeURIComponent).join('/');
 export function gitlabEndpoints(source) {
   const apiBase = `${source.url.origin}/api/v4`;
   const host = source.url.host.toLowerCase();
-  const downloadHosts = new Set(source.redirectHosts);
-  downloadHosts.delete(host);
+  // Never the configured hostname on any port: a bare allowlisted hostname must not admit host:443 for host:8443.
+  const downloadHosts = excludeEndpointHostnames(source.redirectHosts, source.url);
   return {
     apiBase,
     origin: source.url.origin,
@@ -140,6 +140,8 @@ function classifyAssetUrl(ep, tag, u) {
     if (p.startsWith(pkg) && p.length > pkg.length) return 'endpoint';
     return false;
   }
+  // Same hostname on another port is a different endpoint, never a trusted download host.
+  if (hostnameOf(u.host) === hostnameOf(new URL(ep.origin).host)) return false;
   return ep.downloadHosts.has(u.host.toLowerCase()) ? 'download' : false;
 }
 
