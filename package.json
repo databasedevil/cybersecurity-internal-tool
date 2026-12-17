@@ -1,0 +1,16 @@
+{
+  "name": "cybersecurity-internal-tool",
+  "version": "0.1.0",
+  "description": "Dependency-free Node 22+ CLI for fetching and verifying external artifacts into a staging workspace.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "fetch-artifact": "./bin/fetch-artifact.mjs"
+  },
+  "scripts": {
+    "test": "node --test cli-test/*.test.mjs"
+  }
+}

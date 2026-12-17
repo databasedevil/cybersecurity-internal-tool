@@ -1,0 +1,6 @@
+workspace/
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db

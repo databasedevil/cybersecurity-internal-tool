@@ -1,0 +1,20 @@
+{
+  "sources": {
+    "example-github": {
+      "type": "github",
+      "url": "https://github.com/example-org/example-security-rules"
+    },
+    "example-gitlab": {
+      "type": "gitlab",
+      "url": "https://gitlab.com/example-org/example-security-tools"
+    },
+    "example-raw": {
+      "type": "raw",
+      "url": "https://downloads.example.invalid/artifacts/scanner-v1.0.0.tar.gz"
+    },
+    "example-git": {
+      "type": "git",
+      "url": "https://git.example.invalid/example-org/example-mirror.git"
+    }
+  }
+}
