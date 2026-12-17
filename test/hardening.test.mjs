@@ -1,8 +1,9 @@
 // Focused offline regressions: port pinning across hosts/hops, short-secret redaction, zero-progress
 // writes, manifest permissions and case-insensitive symbolic ref rejection.
 import assert from 'node:assert/strict';
-import { chmod, open, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import fsp, { chmod, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { join, sep } from 'node:path';
 import { test } from 'node:test';
 import { fetchArtifact } from '../src/fetch.mjs';
 import { request, streamToFile } from '../src/http.mjs';
@@ -212,6 +213,94 @@ test('manifest: pending copy is restricted to 0600 before publication even when 
     assert.deepEqual(await readManifest(ws), [entry]);
   }
   assert.ok((await readFile(manifest, 'utf8')).endsWith('\n'));
+});
+
+// Named imports of node:fs/promises in src are live bindings of the builtin: mock the default export and
+// sync them, then restore and sync again when the test ends.
+function mockFs(t, name, impl) {
+  const original = fsp[name];
+  const mock = t.mock.method(fsp, name, (...args) => impl(original, ...args));
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+const isManifest = (p) => String(p).endsWith(`${sep}manifest.jsonl`) && !String(p).includes('.lock');
+const eperm = () => Object.assign(new Error('EPERM: operation not permitted, rename (injected)'), { code: 'EPERM' });
+
+async function manifestFixture(t, mode) {
+  const ws = await tempDir(t);
+  const manifest = join(ws, 'manifest.jsonl');
+  const original = JSON.stringify({ id: 'earlier' }) + '\n';
+  await writeFile(manifest, original);
+  await chmod(manifest, mode);
+  const before = (await stat(manifest)).mode & 0o777;
+  const cfg = { sources: { f: { type: 'raw', url: 'https://files.example.test/x.bin' } } };
+  const run = () => fetchArtifact({ config: cfg, workspace: ws, source: 'f', sha256: sha256(DATA) }, { fetch: body(DATA) });
+  const assertUntouched = async () => {
+    assert.equal(await readFile(manifest, 'utf8'), original);
+    assert.equal((await stat(manifest)).mode & 0o777, before, 'manifest mode (read-only attribute) is unchanged');
+    await assert.rejects(stat(manifest + '.lock'), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(join(ws, 'staging')), [], 'staged artifact is removed');
+  };
+  return { ws, manifest, original, run, assertUntouched };
+}
+
+test('manifest: failed replacement keeps original contents, mode and read-only state; lock and staging cleaned', async (t) => {
+  for (const mode of [0o444, 0o644]) {
+    await t.test(`mode ${mode.toString(8)}`, async (t) => {
+      const fx = await manifestFixture(t, mode);
+      let injected = 0;
+      mockFs(t, 'rename', (rename, from, to) => {
+        if (isManifest(to)) {
+          injected++;
+          throw eperm();
+        }
+        return rename(from, to);
+      });
+      await assert.rejects(fx.run(), (err) => {
+        assert.match(err.message, /EPERM/);
+        assert.doesNotMatch(err.message, /restore/);
+        return true;
+      });
+      assert.equal(injected, 1);
+      await fx.assertUntouched();
+    });
+  }
+});
+
+test('manifest: a failure to restore the read-only attribute is surfaced alongside the original error', { skip: process.platform !== 'win32' && 'Windows read-only attribute' }, async (t) => {
+  const fx = await manifestFixture(t, 0o444);
+  mockFs(t, 'rename', (rename, from, to) => {
+    if (isManifest(to)) throw eperm();
+    return rename(from, to);
+  });
+  mockFs(t, 'chmod', (chmod, p, mode) => {
+    if (isManifest(p) && !(mode & 0o200)) throw Object.assign(new Error('EACCES: restore denied (injected)'), { code: 'EACCES' });
+    return chmod(p, mode);
+  });
+  await assert.rejects(fx.run(), (err) => {
+    assert.match(err.message, /^EPERM: operation not permitted, rename \(injected\)/, 'original error comes first');
+    assert.match(err.message, /failed to restore the read-only attribute of manifest\.jsonl: EACCES: restore denied/);
+    return true;
+  });
+  assert.equal(await readFile(fx.manifest, 'utf8'), fx.original);
+  await assert.rejects(stat(fx.manifest + '.lock'), { code: 'ENOENT' });
+  assert.deepEqual(await readdir(join(fx.ws, 'staging')), []);
+});
+
+test('manifest: successful replacement of read-only and writable manifests appends the entry', async (t) => {
+  for (const mode of [0o444, 0o644]) {
+    const fx = await manifestFixture(t, mode);
+    const entry = await fx.run();
+    assert.deepEqual(await readManifest(fx.ws), [{ id: 'earlier' }, entry]);
+    const st = await stat(fx.manifest);
+    if (process.platform === 'win32') assert.ok(st.mode & 0o200, 'published manifest is writable');
+    else assert.equal(st.mode & 0o777, 0o600);
+    await assert.rejects(stat(fx.manifest + '.lock'), { code: 'ENOENT' });
+  }
 });
 
 // ---------------------------------------------------------------- refs

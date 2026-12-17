@@ -141,9 +141,23 @@ async function appendManifest(root, entry, signal) {
       await fh.close();
     }
     signal.throwIfAborted();
-    // Windows refuses to replace a read-only file by rename; the old manifest is being superseded anyway.
-    if (st && process.platform === 'win32') await chmod(file, 0o600);
-    await rename(pending, file);
+    // Windows refuses to replace a read-only file by rename: clear the attribute only when it is set, and
+    // put it back (still under the lock) if the replacement fails, so a failed update leaves no trace.
+    const clearedReadOnly = Boolean(st) && process.platform === 'win32' && !(st.mode & 0o200);
+    if (clearedReadOnly) await chmod(file, 0o600);
+    try {
+      await rename(pending, file);
+    } catch (err) {
+      if (clearedReadOnly) {
+        try {
+          await chmod(file, st.mode & 0o777);
+        } catch (restoreErr) {
+          err.restoreError = restoreErr;
+          err.message += `; additionally failed to restore the read-only attribute of manifest.jsonl: ${restoreErr.message}`;
+        }
+      }
+      throw err;
+    }
   } finally {
     // A cleanup error after publication must never cause removal of the recorded artifact.
     await rm(lock, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
