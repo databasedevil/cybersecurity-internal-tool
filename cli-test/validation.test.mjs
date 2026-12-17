@@ -18,6 +18,7 @@ const EXAMPLE_CONFIG = JSON.parse(
 );
 const SAMPLE_SHA256 = 'E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855';
 const SAMPLE_COMMIT_SHA = '0123456789abcdef0123456789abcdef01234567';
+const SAMPLE_64_HEX_REF = 'a'.repeat(64);
 
 describe('parseCliArgs', () => {
   it('parses help and version flags without requiring other options', () => {
@@ -153,6 +154,41 @@ describe('validateConfig', () => {
         }),
       /exact HTTPS file/
     );
+    assert.throws(
+      () =>
+        validateConfig({
+          sources: { bad: { type: 'raw', url: 'https://example.invalid/file.tar.gz?sig=abc' } },
+        }),
+      /query parameters/
+    );
+    assert.throws(
+      () =>
+        validateConfig({
+          sources: { bad: { type: 'raw', url: 'https://example.invalid/file.tar.gz?' } },
+        }),
+      /query parameters/
+    );
+    assert.throws(
+      () =>
+        validateConfig({
+          sources: { bad: { type: 'raw', url: 'https://example.invalid/file.tar.gz#' } },
+        }),
+      /fragment/
+    );
+    assert.throws(
+      () =>
+        validateConfig({
+          sources: { bad: { type: 'github', url: 'https://github.com/example-org/repo/extra' } },
+        }),
+      /owner and repository/
+    );
+    assert.throws(
+      () =>
+        validateConfig({
+          sources: { bad: { type: 'raw', url: `https://example.invalid/${'a'.repeat(2040)}` } },
+        }),
+      /<= 2048/
+    );
 
     const malformedUrl = 'not-a-valid-url-with-secret-value';
     assert.throws(
@@ -164,6 +200,114 @@ describe('validateConfig', () => {
         err instanceof CliError &&
         /malformed URL/i.test(err.message) &&
         !err.message.includes(malformedUrl)
+    );
+  });
+
+  it('supports redirectHosts and optional git username without weakening secret checks', () => {
+    const validated = validateConfig({
+      sources: {
+        nestedGl: {
+          type: 'gitlab',
+          url: 'https://git.corp.invalid/grp/sub/proj',
+          redirectHosts: ['CDN.EXAMPLE.INVALID'],
+        },
+        cdnRaw: {
+          type: 'raw',
+          url: 'https://files.example.invalid/tool.tar.gz',
+          redirectHosts: ['objects.example.invalid', 'mirror.example.invalid'],
+        },
+        privGit: {
+          type: 'git',
+          url: 'https://git.example.invalid/org/repo.git',
+          username: 'oauth2-bot_1',
+        },
+      },
+    });
+
+    assert.deepEqual(validated.sources.nestedGl.redirectHosts, ['cdn.example.invalid']);
+    assert.deepEqual(validated.sources.cdnRaw.redirectHosts, [
+      'objects.example.invalid',
+      'mirror.example.invalid',
+    ]);
+    assert.equal(validated.sources.privGit.username, 'oauth2-bot_1');
+    assert.equal('username' in validated.sources.cdnRaw, false);
+    assert.equal('redirectHosts' in validated.sources.privGit, false);
+
+    // Invalid redirectHosts
+    for (const badHosts of [
+      'cdn.example.invalid',
+      ['https://cdn.example.invalid'],
+      ['cdn.example.invalid:8443'],
+      ['cdn.example.invalid/path'],
+      ['*.example.invalid'],
+      [''],
+      ['.bad.invalid'],
+      ['bad..invalid'],
+      [123],
+    ]) {
+      assert.throws(
+        () =>
+          validateConfig({
+            sources: {
+              s: { type: 'raw', url: 'https://files.example.invalid/a', redirectHosts: badHosts },
+            },
+          }),
+        CliError
+      );
+    }
+
+    // Username restrictions & secret checks remain strict
+    for (const badUser of ['', 'bad user', 'user:pass', 'user@host', 'a'.repeat(65), 42]) {
+      assert.throws(
+        () =>
+          validateConfig({
+            sources: {
+              s: { type: 'git', url: 'https://git.example.invalid/org/repo.git', username: badUser },
+            },
+          }),
+        CliError
+      );
+    }
+    for (const nonGitType of ['github', 'gitlab', 'raw']) {
+      const url =
+        nonGitType === 'raw'
+          ? 'https://files.example.invalid/a'
+          : `https://${nonGitType}.example.invalid/org/repo`;
+      assert.throws(
+        () =>
+          validateConfig({
+            sources: {
+              s: { type: nonGitType, url, username: 'alice' },
+            },
+          }),
+        /only supports 'username' when type is 'git'/
+      );
+    }
+    assert.throws(
+      () =>
+        validateConfig({
+          sources: {
+            s: {
+              type: 'git',
+              url: 'https://git.example.invalid/org/repo.git',
+              username: 'alice',
+              password: 'secret',
+            },
+          },
+        }),
+      /environment variables/i
+    );
+    assert.throws(
+      () =>
+        validateConfig({
+          sources: {
+            s: {
+              type: 'git',
+              url: 'https://alice@git.example.invalid/org/repo.git',
+            },
+          },
+        }),
+      /credentials/i
     );
   });
 });
@@ -256,9 +400,40 @@ describe('validateSourceRequest', () => {
           source: 'example-github',
           sourceConfig: gh,
           path: 'a.txt',
+          ref: SAMPLE_64_HEX_REF,
+        }),
+      /64-character hex commit SHAs are not supported/
+    );
+    assert.throws(
+      () =>
+        validateSourceRequest({
+          source: 'example-gitlab',
+          sourceConfig: gl,
+          asset: 'a.tgz',
+          ref: SAMPLE_64_HEX_REF,
+          sha256: SAMPLE_SHA256,
+        }),
+      /64-character hex commit SHAs are not supported/
+    );
+    assert.throws(
+      () =>
+        validateSourceRequest({
+          source: 'example-github',
+          sourceConfig: gh,
+          path: 'a.txt',
           ref: 'refs/heads/main',
         }),
-      /branch refs/
+      /refs/
+    );
+    assert.throws(
+      () =>
+        validateSourceRequest({
+          source: 'example-gitlab',
+          sourceConfig: gl,
+          path: 'a.txt',
+          ref: 'refs/tags/v1.0.0',
+        }),
+      /refs/
     );
     assert.throws(
       () =>
@@ -270,6 +445,18 @@ describe('validateSourceRequest', () => {
         }),
       /traversal/
     );
+    for (const badPath of ['a/.GIT/x', '.git/config', 'C:/x', ':(glob)x', 'a*']) {
+      assert.throws(
+        () =>
+          validateSourceRequest({
+            source: 'example-github',
+            sourceConfig: gh,
+            path: badPath,
+            ref: 'v1.0.0',
+          }),
+        CliError
+      );
+    }
     assert.throws(
       () =>
         validateSourceRequest({
@@ -283,7 +470,7 @@ describe('validateSourceRequest', () => {
     );
   });
 
-  it('validates raw and git source rules strictly', () => {
+  it('validates raw and git source rules strictly and aligns git refs with src/validate.mjs', () => {
     assert.deepEqual(
       validateSourceRequest({
         source: 'example-raw',
@@ -325,20 +512,44 @@ describe('validateSourceRequest', () => {
       }),
       { ref: 'v2.0.0', path: 'policies/main.json', asset: undefined, sha256: undefined }
     );
+    assert.deepEqual(
+      validateSourceRequest({
+        source: 'example-git',
+        sourceConfig: git,
+        path: 'policies/main.json',
+        ref: SAMPLE_COMMIT_SHA,
+      }),
+      { ref: SAMPLE_COMMIT_SHA, path: 'policies/main.json', asset: undefined, sha256: undefined }
+    );
     assert.throws(
       () => validateSourceRequest({ source: 'example-git', sourceConfig: git, ref: 'v2.0.0' }),
       /--path/
     );
-    assert.throws(
-      () =>
-        validateSourceRequest({
-          source: 'example-git',
-          sourceConfig: git,
-          path: 'policies/main.json',
-          ref: 'HEAD',
-        }),
-      /HEAD/
-    );
+    for (const badGitRef of [
+      'HEAD',
+      'refs/heads/main',
+      'refs/tags/v2.0.0',
+      '0123456',
+      'abcd',
+      SAMPLE_64_HEX_REF,
+      'v1.',
+      '.hidden',
+      'a/.hidden',
+      'v1.lock',
+      'a.lock/b',
+    ]) {
+      assert.throws(
+        () =>
+          validateSourceRequest({
+            source: 'example-git',
+            sourceConfig: git,
+            path: 'policies/main.json',
+            ref: badGitRef,
+          }),
+        CliError,
+        `expected git ref '${badGitRef}' to be rejected`
+      );
+    }
   });
 });
 

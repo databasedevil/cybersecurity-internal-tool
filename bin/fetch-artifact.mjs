@@ -105,7 +105,7 @@ function prepareWorkspace(workspaceArg, cwd) {
 /**
  * Lazily imports the backend fetchArtifact implementation from ../src/fetch.mjs.
  * @returns {Promise<(params: {
- *   config: { sources: Record<string, { type: 'github'|'gitlab'|'raw'|'git', url: string }> },
+ *   config: { sources: Record<string, { type: 'github'|'gitlab'|'raw'|'git', url: string, redirectHosts?: string[], username?: string }> },
  *   workspace: string,
  *   source: string,
  *   ref?: string,
@@ -180,7 +180,7 @@ export async function runCli(argv, io = {}) {
     }
 
     const config = loadTrustedConfig(args.configPath, cwd);
-    const sourceConfig = config.sources[args.source];
+    const sourceConfig = Object.hasOwn(config.sources, args.source) ? config.sources[args.source] : undefined;
     if (!sourceConfig) {
       const available = Object.keys(config.sources).join(', ');
       throw new CliError(
