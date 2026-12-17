@@ -38,11 +38,15 @@ test('provenance omits query and rejects tokens in metadata before publishing', 
   const workspace = await tempDir(t);
   const ref = '1'.repeat(40);
   const path = 'private-secret/file';
+  const blobUrl = `https://github.com/acme/tools/blob/${ref}/${path}`;
   const url = 'https://api.github.com/repos/acme/tools/contents/' + path;
   const fetch = mockFetch({
     ['https://api.github.com/repos/acme/tools/commits/' + ref]: body(ref),
     [url + '?ref=' + ref]: ({ headers }) => headers.get('accept') === 'application/vnd.github.raw'
-      ? body('data')() : json({ type: 'file', path, size: 4, sha: gitBlobSha1('data') })(),
+      ? body('data')() : json({
+        type: 'file', path, size: 4, sha: gitBlobSha1('data'),
+        html_url: `${blobUrl}?tracking=omit-me`,
+      })(),
   });
   const params = { workspace, config: { sources: { gh: { type: 'github', url: 'https://github.com/acme/tools' } } }, source: 'gh', path, ref };
   await assert.rejects(fetchArtifact({ ...params, token: 'private-secret' }, { fetch }), { code: 'INVALID_REQUEST' });
@@ -51,7 +55,7 @@ test('provenance omits query and rejects tokens in metadata before publishing', 
   assert.deepEqual(await readManifest(workspace), []);
   assert.deepEqual(await readdir(join(workspace, 'staging')), []);
   const entry = await fetchArtifact(params, { fetch });
-  assert.equal(entry.url, url);
+  assert.equal(entry.url, blobUrl);
   assert.deepEqual(await readManifest(workspace), [entry]);
 });
 
