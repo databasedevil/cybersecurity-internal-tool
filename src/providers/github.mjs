@@ -1,5 +1,5 @@
 // GitHub / GitHub Enterprise Server via REST API.
-import { downloadToFile, getJson, getText, verifyRepoBlob } from '../http.mjs';
+import { downloadToFile, excludeEndpointHostnames, getJson, getText, verifyRepoBlob } from '../http.mjs';
 import { fail, SHA1_HEX } from '../util.mjs';
 
 // Release-asset CDNs used by github.com. Trusted for release-asset downloads ONLY (never metadata or files).
@@ -13,9 +13,13 @@ export function githubEndpoints(source) {
   const apiBase = isDotCom ? 'https://api.github.com' : `${source.url.origin}/api/v3`;
   const api = new URL(apiBase);
   const repoPath = `${encodeURIComponent(source.owner)}/${encodeURIComponent(source.repo)}`;
-  // Download hosts: explicit config redirectHosts plus (github.com only) the release CDNs; never the API host.
-  const downloadHosts = new Set([...source.redirectHosts, ...(isDotCom ? GITHUB_COM_ASSET_HOSTS : [])]);
-  downloadHosts.delete(api.host.toLowerCase());
+  // Download hosts: explicit config redirectHosts plus (github.com only) the release CDNs; never the API or
+  // configured hostname on any port (a bare allowlisted hostname must not turn ghe:8443 into ghe:443).
+  const downloadHosts = excludeEndpointHostnames(
+    [...source.redirectHosts, ...(isDotCom ? GITHUB_COM_ASSET_HOSTS : [])],
+    api,
+    ...(isDotCom ? [] : [source.url]),
+  );
   return {
     apiBase,
     credentialOrigin: api.origin,
