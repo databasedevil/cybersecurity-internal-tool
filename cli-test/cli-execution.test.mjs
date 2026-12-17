@@ -40,6 +40,9 @@ describe('CLI lazy backend loading', () => {
     assert.equal(res.code, 0);
     assert.match(res.stdout, /Usage:/);
     assert.match(res.stdout, /fetch-artifact/);
+    assert.match(res.stdout, /40-hex/);
+    assert.match(res.stdout, /redirectHosts/);
+    assert.match(res.stdout, /username/);
     assert.doesNotMatch(res.stdout, /ARTIFACT_TOKEN|GITHUB_TOKEN|GITLAB_TOKEN/);
     assert.equal(res.stderr, '');
   });
@@ -55,6 +58,32 @@ describe('CLI lazy backend loading', () => {
     const res = await runNode(REPO_CLI, ['--config', 'sources.example.json', '--source', 'example-raw']);
     assert.equal(res.code, 2);
     assert.match(res.stderr, /Missing required '--sha256/);
+
+    const hex64Res = await runNode(REPO_CLI, [
+      '--config',
+      'sources.example.json',
+      '--source',
+      'example-git',
+      '--path',
+      'policies/baseline.json',
+      '--ref',
+      'a'.repeat(64),
+    ]);
+    assert.equal(hex64Res.code, 2);
+    assert.match(hex64Res.stderr, /64-character hex commit SHAs/);
+
+    const protoRes = await runNode(REPO_CLI, [
+      '--config',
+      'sources.example.json',
+      '--source',
+      'toString',
+      '--path',
+      'policies/baseline.json',
+      '--ref',
+      'v1.0.0',
+    ]);
+    assert.equal(protoRes.code, 2);
+    assert.match(protoRes.stderr, /Unknown source alias 'toString'/);
   });
 
   it('reports missing ../src/fetch.mjs clearly in an isolated copy of bin and package', async () => {
@@ -114,6 +143,7 @@ describe('CLI end-to-end execution with isolated temporary mock backend', () => 
   return {
     source: params.source,
     type: params.config.sources[params.source].type,
+    sourceConfig: params.config.sources[params.source],
     workspace: params.workspace,
     ref: params.ref ?? null,
     path: params.path ?? null,
@@ -247,6 +277,82 @@ describe('CLI end-to-end execution with isolated temporary mock backend', () => 
     assert.equal(gitEntry.type, 'git');
     assert.equal(gitEntry.path, 'baselines/cis.json');
     assert.equal(gitEntry.hasToken, false);
+  });
+
+  it('forwards validated redirectHosts and git username to backend and rejects raw query URLs', async () => {
+    const ws = path.join(tmpRoot, 'ws-config-opts');
+    const customConfigPath = path.join(tmpRoot, 'sources.custom.json');
+    writeFileSync(
+      customConfigPath,
+      JSON.stringify({
+        sources: {
+          'cdn-raw': {
+            type: 'raw',
+            url: 'https://downloads.example.invalid/tool.tar.gz',
+            redirectHosts: ['CDN.EXAMPLE.INVALID'],
+          },
+          'corp-git': {
+            type: 'git',
+            url: 'https://git.example.invalid/org/repo.git',
+            username: 'ci-reader',
+          },
+        },
+      }),
+      'utf8'
+    );
+
+    const rawRes = await runNode(
+      tmpCli,
+      ['-c', customConfigPath, '-w', ws, '-s', 'cdn-raw', '--sha256', SAMPLE_SHA256],
+      { cwd: tmpRoot }
+    );
+    assert.equal(rawRes.code, 0, rawRes.stderr);
+    const rawEntry = JSON.parse(rawRes.stdout);
+    assert.deepEqual(rawEntry.sourceConfig.redirectHosts, ['cdn.example.invalid']);
+
+    const gitRes = await runNode(
+      tmpCli,
+      [
+        '-c',
+        customConfigPath,
+        '-w',
+        ws,
+        '-s',
+        'corp-git',
+        '-p',
+        'policies/main.yml',
+        '-r',
+        '0123456789abcdef0123456789abcdef01234567',
+        '--token-env',
+        'GIT_TOKEN',
+      ],
+      { cwd: tmpRoot, env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, GIT_TOKEN: 'git-secret-val' } }
+    );
+    assert.equal(gitRes.code, 0, gitRes.stderr);
+    const gitEntry = JSON.parse(gitRes.stdout);
+    assert.equal(gitEntry.sourceConfig.username, 'ci-reader');
+    assert.equal(gitEntry.hasToken, true);
+
+    const badRawConfigPath = path.join(tmpRoot, 'sources.bad-raw.json');
+    writeFileSync(
+      badRawConfigPath,
+      JSON.stringify({
+        sources: {
+          'bad-raw': {
+            type: 'raw',
+            url: 'https://downloads.example.invalid/tool.tar.gz?token=abc',
+          },
+        },
+      }),
+      'utf8'
+    );
+    const badRawRes = await runNode(
+      tmpCli,
+      ['-c', badRawConfigPath, '-w', ws, '-s', 'bad-raw', '--sha256', SAMPLE_SHA256],
+      { cwd: tmpRoot }
+    );
+    assert.equal(badRawRes.code, 2);
+    assert.match(badRawRes.stderr, /query parameters/);
   });
 
   it('redacts tokens in error output and refuses to print leaked tokens from backend responses', async () => {

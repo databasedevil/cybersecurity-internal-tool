@@ -4,9 +4,13 @@ export const VALID_SOURCE_TYPES = Object.freeze(['github', 'gitlab', 'raw', 'git
 
 const VALID_TYPE_SET = new Set(VALID_SOURCE_TYPES);
 const ALIAS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const URL_SEGMENT_PATTERN = /^[A-Za-z0-9_.~-]+$/;
+const HOSTNAME_PATTERN = /^[A-Za-z0-9.-]+$/;
+const USERNAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
 const SHA256_PATTERN = /^[0-9a-fA-F]{64}$/;
-const FULL_COMMIT_SHA_PATTERN = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
-const SHORT_COMMIT_SHA_PATTERN = /^[0-9a-fA-F]{7,39}$/;
+const SHA1_COMMIT_SHA_PATTERN = /^[0-9a-fA-F]{40}$/;
+const SHA256_REF_PATTERN = /^[0-9a-fA-F]{64}$/;
+const SHORT_COMMIT_SHA_PATTERN = /^[0-9a-fA-F]{4,39}$/;
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const FORBIDDEN_REF_NAMES = new Set(['HEAD', 'FETCH_HEAD', 'ORIG_HEAD', 'MERGE_HEAD', 'CHERRY_PICK_HEAD']);
 const FORBIDDEN_CONFIG_SECRET_KEYS = new Set([
@@ -48,22 +52,24 @@ Required:
   -s, --source <alias>      Source alias defined in config.sources
 
 Options:
-  -w, --workspace <dir>     Workspace directory for staging/ and manifest.jsonl (default: ./workspace)
-  -r, --ref <ref>           Git ref (tag or full commit SHA for github/gitlab; ref for git)
-  -p, --path <repo-path>    Repository-relative path (required for git; github/gitlab repo mode)
+  -w, --workspace <dir>     Trusted local workspace for staging/ and manifest.jsonl (default: ./workspace)
+  -r, --ref <ref>           Git ref (plain tag or full 40-hex commit SHA; tag only for --asset)
+  -p, --path <repo-path>    Repository-relative POSIX path (required for git; github/gitlab repo mode)
   -a, --asset <name>        Release asset filename (github/gitlab release mode; requires --sha256)
       --sha256 <hex>        Expected 64-character SHA-256 checksum (required for raw and --asset)
-      --token-env <var>     Environment variable name holding an optional private API token
+      --token-env <var>     Environment variable name holding an optional private API/Git token
   -h, --help                Show this help message and exit
   -v, --version             Show CLI version and exit
 
 Source type rules:
-  github | gitlab   Web repo root URL; pass (--path + --ref [full SHA or tag]) OR (--asset + --ref <tag> + --sha256)
-  raw               Exact HTTPS file URL; requires --sha256 (forbids --ref, --path, --asset)
-  git               HTTPS git repo URL; requires --path + --ref (forbids --asset; --sha256 optional)
+  github | gitlab   Web repo root URL (no query/fragment/.git); (--path + --ref <40-hex SHA or tag>) OR (--asset + --ref <tag> + --sha256)
+  raw               Exact HTTPS file URL (no query/fragment); requires --sha256 (forbids --ref, --path, --asset)
+  git               HTTPS git repo URL (no query/fragment; requires git CLI); --path + --ref <40-hex SHA or tag> (forbids --asset; --sha256 optional)
 
 Security notes:
-  - Only pass reviewed, trusted configuration files to --config.
+  - Only pass reviewed, trusted configuration files to --config and trusted local directories to --workspace.
+  - Config entries support optional 'redirectHosts' (bare hostnames) and, for 'git' sources, optional 'username'.
+  - 64-hex commit SHAs, abbreviated SHAs, branch refs ('refs/...'), and 'HEAD' are rejected.
   - Tokens are read only when --token-env <var> is explicitly passed (never via CLI flags,
     config files, or automatic ambient environment variable fallbacks).
 `;
@@ -179,9 +185,18 @@ export function parseCliArgs(argv) {
 }
 
 /**
+ * @typedef {{
+ *   type: 'github' | 'gitlab' | 'raw' | 'git',
+ *   url: string,
+ *   redirectHosts?: string[],
+ *   username?: string,
+ * }} ValidatedSourceConfig
+ */
+
+/**
  * Validates a parsed JSON configuration object.
  * @param {unknown} rawConfig
- * @returns {{ sources: Record<string, { type: 'github'|'gitlab'|'raw'|'git', url: string }> }}
+ * @returns {{ sources: Record<string, ValidatedSourceConfig> }}
  */
 export function validateConfig(rawConfig) {
   if (!isPlainObject(rawConfig)) {
@@ -203,7 +218,7 @@ export function validateConfig(rawConfig) {
     throw new CliError("Invalid config: 'sources' must define at least one source alias.");
   }
 
-  /** @type {Record<string, { type: 'github'|'gitlab'|'raw'|'git', url: string }>} */
+  /** @type {Record<string, ValidatedSourceConfig>} */
   const validatedSources = {};
 
   for (const [alias, definition] of sourceEntries) {
@@ -223,7 +238,7 @@ export function validateConfig(rawConfig) {
           `Invalid config: source '${alias}' must not contain '${key}'. Tokens and credentials must only be provided via environment variables.`
         );
       }
-      if (key !== 'type' && key !== 'url') {
+      if (key !== 'type' && key !== 'url' && key !== 'redirectHosts' && key !== 'username') {
         throw new CliError(`Invalid config: source '${alias}' has unsupported property '${key}'.`);
       }
     }
@@ -234,16 +249,61 @@ export function validateConfig(rawConfig) {
       );
     }
 
-    if (typeof definition.url !== 'string' || definition.url.trim().length === 0) {
-      throw new CliError(`Invalid config: source '${alias}' requires a non-empty 'url' string.`);
+    if (
+      typeof definition.url !== 'string' ||
+      definition.url.trim().length === 0 ||
+      definition.url.length > 2048 ||
+      /[\0-\x1f\x7f]/.test(definition.url)
+    ) {
+      throw new CliError(`Invalid config: source '${alias}' requires a non-empty 'url' string (<= 2048 chars, no control characters).`);
     }
 
-    validateSourceUrl(alias, /** @type {'github'|'gitlab'|'raw'|'git'} */ (definition.type), definition.url);
+    const sourceType = /** @type {'github'|'gitlab'|'raw'|'git'} */ (definition.type);
+    validateSourceUrl(alias, sourceType, definition.url);
 
-    validatedSources[alias] = {
-      type: /** @type {'github'|'gitlab'|'raw'|'git'} */ (definition.type),
+    /** @type {ValidatedSourceConfig} */
+    const validatedEntry = {
+      type: sourceType,
       url: definition.url,
     };
+
+    if (definition.redirectHosts !== undefined) {
+      if (!Array.isArray(definition.redirectHosts)) {
+        throw new CliError(`Invalid config: source '${alias}' property 'redirectHosts' must be an array of bare hostnames.`);
+      }
+      const normalizedHosts = [];
+      for (const host of definition.redirectHosts) {
+        if (
+          typeof host !== 'string' ||
+          host.length === 0 ||
+          host.length > 253 ||
+          !HOSTNAME_PATTERN.test(host) ||
+          host.startsWith('.') ||
+          host.endsWith('.') ||
+          host.includes('..')
+        ) {
+          throw new CliError(
+            `Invalid config: source '${alias}' 'redirectHosts' must contain bare hostnames only (no schemes, paths, ports, or wildcards).`
+          );
+        }
+        normalizedHosts.push(host.toLowerCase());
+      }
+      validatedEntry.redirectHosts = normalizedHosts;
+    }
+
+    if (definition.username !== undefined) {
+      if (sourceType !== 'git') {
+        throw new CliError(`Invalid config: source '${alias}' only supports 'username' when type is 'git'.`);
+      }
+      if (typeof definition.username !== 'string' || !USERNAME_PATTERN.test(definition.username)) {
+        throw new CliError(
+          `Invalid config: source '${alias}' 'username' must be 1-64 characters matching /^[A-Za-z0-9._-]{1,64}$/.`
+        );
+      }
+      validatedEntry.username = definition.username;
+    }
+
+    validatedSources[alias] = validatedEntry;
   }
 
   return { sources: validatedSources };
@@ -275,8 +335,18 @@ function validateSourceUrl(alias, type, rawUrl) {
     );
   }
 
-  if (parsed.hash !== '') {
+  if (!parsed.hostname) {
+    throw new CliError(`Invalid config: source '${alias}' URL must include a hostname.`);
+  }
+
+  if (parsed.hash !== '' || rawUrl.includes('#')) {
     throw new CliError(`Invalid config: source '${alias}' URL must not include a '#' fragment.`);
+  }
+
+  if (parsed.search !== '' || rawUrl.includes('?')) {
+    throw new CliError(
+      `Invalid config: ${type} source '${alias}' URL must not contain query parameters.`
+    );
   }
 
   if (type === 'raw') {
@@ -288,31 +358,41 @@ function validateSourceUrl(alias, type, rawUrl) {
     return;
   }
 
-  if (parsed.search !== '') {
+  const segments = parsed.pathname.replace(/\/+$/, '').split('/').slice(1);
+  if (segments.length === 0 || segments.some((s) => !URL_SEGMENT_PATTERN.test(s) || s === '.' || s === '..')) {
     throw new CliError(
-      `Invalid config: ${type} source '${alias}' URL must not contain query parameters.`
+      `Invalid config: ${type} source '${alias}' URL must be a valid repository URL path.`
     );
   }
 
-  const segments = parsed.pathname.split('/').filter(Boolean);
-  if (segments.length < 2) {
-    throw new CliError(
-      `Invalid config: ${type} source '${alias}' URL must include at least owner and repository path segments.`
-    );
-  }
-
-  if (type === 'github' || type === 'gitlab') {
-    if (parsed.pathname.endsWith('.git')) {
+  if (type === 'github') {
+    if (segments.length !== 2) {
       throw new CliError(
-        `Invalid config: ${type} source '${alias}' must be a web repository root URL without '.git' (use type 'git' for .git URLs).`
+        `Invalid config: github source '${alias}' URL must have exactly owner and repository path segments (https://host/owner/repo).`
       );
     }
-    if (
-      segments.length > 2 &&
-      ['blob', 'tree', 'raw', 'releases', 'commit', 'archive', '-'].includes(segments[2])
-    ) {
+    if (segments[1].endsWith('.git')) {
       throw new CliError(
-        `Invalid config: ${type} source '${alias}' must be the web repository root URL, not a subpath like '/${segments[2]}/...'.`
+        `Invalid config: github source '${alias}' must be a web repository root URL without '.git' (use type 'git' for .git URLs).`
+      );
+    }
+    return;
+  }
+
+  if (type === 'gitlab') {
+    if (segments.length < 2) {
+      throw new CliError(
+        `Invalid config: gitlab source '${alias}' URL must include at least group and project path segments.`
+      );
+    }
+    if (segments.includes('-')) {
+      throw new CliError(
+        `Invalid config: gitlab source '${alias}' must be the web repository root URL, not a subpath containing '/-/'.`
+      );
+    }
+    if (segments.at(-1).endsWith('.git')) {
+      throw new CliError(
+        `Invalid config: gitlab source '${alias}' must be a web repository root URL without '.git' (use type 'git' for .git URLs).`
       );
     }
   }
@@ -346,14 +426,17 @@ function validateSha256(sha256, { required, context }) {
  * @param {string} repoPath
  */
 function validateRepoPath(repoPath) {
+  if (repoPath.length === 0 || repoPath.length > 1024) {
+    throw new CliError("Invalid '--path': path must be between 1 and 1024 characters.");
+  }
   if (/[\0-\x1f\x7f]/.test(repoPath)) {
     throw new CliError("Invalid '--path': control characters are not allowed.");
   }
   if (repoPath.includes('\\')) {
     throw new CliError("Invalid '--path': use forward slashes ('/') rather than backslashes.");
   }
-  if (repoPath.startsWith('/')) {
-    throw new CliError("Invalid '--path': path must be relative to the repository root (no leading '/').");
+  if (repoPath.startsWith('/') || /^[A-Za-z]:/.test(repoPath)) {
+    throw new CliError("Invalid '--path': path must be relative to the repository root (no leading '/' or drive prefix).");
   }
 
   const segments = repoPath.split('/');
@@ -363,6 +446,12 @@ function validateRepoPath(repoPath) {
         `Invalid '--path' '${repoPath}': empty segments, '.', and '..' path traversal are not allowed.`
       );
     }
+    if (segment.toLowerCase() === '.git') {
+      throw new CliError(`Invalid '--path' '${repoPath}': path must not address '.git'.`);
+    }
+  }
+  if (segments[0].startsWith(':') || /[*?[\]]/.test(repoPath)) {
+    throw new CliError(`Invalid '--path' '${repoPath}': pathspec magic and globs are not allowed.`);
   }
 }
 
@@ -371,22 +460,28 @@ function validateRepoPath(repoPath) {
  * @param {string} asset
  */
 function validateAssetName(asset) {
+  if (asset.length === 0 || asset.length > 255) {
+    throw new CliError("Invalid '--asset': asset name must be between 1 and 255 characters.");
+  }
   if (/[\0-\x1f\x7f]/.test(asset)) {
     throw new CliError("Invalid '--asset': control characters are not allowed.");
   }
-  if (asset.includes('/') || asset.includes('\\') || asset === '.' || asset === '..' || asset.includes('..')) {
+  if (asset.includes('/') || asset.includes('\\') || asset === '.' || asset === '..') {
     throw new CliError(
-      `Invalid '--asset' '${asset}': expected a plain asset filename without path separators or '..'.`
+      `Invalid '--asset' '${asset}': expected a plain asset filename without path separators or '.'/'..'.`
     );
   }
 }
 
 /**
- * Validates a git ref or tag/commit SHA according to source mode.
+ * Validates a git ref (40-hex commit SHA or plain tag) according to source mode.
  * @param {string} ref
  * @param {'github-gitlab-path' | 'github-gitlab-asset' | 'git'} mode
  */
 function validateRef(ref, mode) {
+  if (typeof ref !== 'string' || ref.length === 0 || ref.length > 200) {
+    throw new CliError("Invalid '--ref': ref must be between 1 and 200 characters.");
+  }
   if (/[\s\0-\x1f\x7f]/.test(ref)) {
     throw new CliError("Invalid '--ref': whitespace and control characters are not allowed.");
   }
@@ -396,27 +491,38 @@ function validateRef(ref, mode) {
   if (ref.startsWith('/') || ref.endsWith('/')) {
     throw new CliError("Invalid '--ref': ref must not start or end with '/'.");
   }
+  if (ref.endsWith('.')) {
+    throw new CliError("Invalid '--ref': ref must not end with '.'.");
+  }
   if (ref.includes('..') || ref.includes('//') || ref.includes('@{') || /[\\~^:?*[]/.test(ref) || ref.endsWith('.lock')) {
     throw new CliError(`Invalid '--ref' '${ref}': contains disallowed git ref syntax.`);
+  }
+  if (ref.split('/').some((s) => s.startsWith('.') || s.endsWith('.lock'))) {
+    throw new CliError(`Invalid '--ref' '${ref}': path segments must not start with '.' or end with '.lock'.`);
   }
   if (FORBIDDEN_REF_NAMES.has(ref.toUpperCase())) {
     throw new CliError(`Invalid '--ref' '${ref}': symbolic HEAD refs are not allowed.`);
   }
-
-  if (mode === 'github-gitlab-path' || mode === 'github-gitlab-asset') {
-    if (ref.startsWith('refs/heads/')) {
-      throw new CliError(
-        `Invalid '--ref' '${ref}': branch refs ('refs/heads/...') are not allowed for github/gitlab; specify a tag or full commit SHA.`
-      );
-    }
-    if (SHORT_COMMIT_SHA_PATTERN.test(ref)) {
-      throw new CliError(
-        `Invalid '--ref' '${ref}': abbreviated commit SHAs are not allowed; specify a full 40/64-character commit SHA or a release tag.`
-      );
-    }
+  if (/^refs\//i.test(ref)) {
+    throw new CliError(
+      `Invalid '--ref' '${ref}': qualified 'refs/...' names (such as branch refs 'refs/heads/...') are not allowed; specify a plain tag or full 40-character commit SHA.`
+    );
+  }
+  if (SHORT_COMMIT_SHA_PATTERN.test(ref)) {
+    throw new CliError(
+      `Invalid '--ref' '${ref}': abbreviated commit SHAs are not allowed; specify a full 40-character hex commit SHA or a plain tag.`
+    );
+  }
+  if (SHA256_REF_PATTERN.test(ref)) {
+    throw new CliError(
+      `Invalid '--ref' '${ref}': 64-character hex commit SHAs are not supported; specify a full 40-character hex commit SHA or a plain tag.`
+    );
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._+/-]*$/.test(ref)) {
+    throw new CliError(`Invalid '--ref' '${ref}': ref must be a full 40-character commit SHA or a plain tag name.`);
   }
 
-  if (mode === 'github-gitlab-asset' && FULL_COMMIT_SHA_PATTERN.test(ref)) {
+  if (mode === 'github-gitlab-asset' && SHA1_COMMIT_SHA_PATTERN.test(ref)) {
     throw new CliError(
       `Invalid '--ref' '${ref}': release asset downloads require a release tag, not a commit SHA.`
     );
@@ -427,7 +533,7 @@ function validateRef(ref, mode) {
  * Validates request parameters against the selected source configuration.
  * @param {{
  *   source: string,
- *   sourceConfig: { type: 'github'|'gitlab'|'raw'|'git', url: string },
+ *   sourceConfig: ValidatedSourceConfig,
  *   ref?: string,
  *   path?: string,
  *   asset?: string,
