@@ -3,8 +3,21 @@ name = "artifact-fetcher"
 version = "0.1.0"
 edition = "2021"
 publish = false
+build = "build.rs"
+
+[features]
+# Opt-in, Windows x64 only: embed node.exe, MinGit and the trusted CLI sources into one self-contained EXE.
+# Requires FETCHER_BUNDLE_DIR and FETCHER_NODE_EXE at build time (see build.rs).
+standalone = ["dep:zip"]
 
 [dependencies]
 eframe = "0.31"
+flate2 = "1"
 rfd = "0.15"
 serde_json = "1"
+sha2 = "0.10"
+
+[build-dependencies]
+flate2 = "1"
+sha2 = "0.10"
+zip = { version = "2", optional = true, default-features = false, features = ["deflate"] }
