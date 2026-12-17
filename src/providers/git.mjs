@@ -1,4 +1,6 @@
 // Generic Git-over-HTTPS: shallow fetch into an isolated bare repo, read one blob, never check out.
+import { once } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { spawn } from 'node:child_process';
 import { lstat, mkdir, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -11,44 +13,36 @@ const ENV_PASSTHROUGH = ['PATH', 'Path', 'SystemRoot', 'SYSTEMROOT', 'windir', '
  * Default git runner: no shell, minimal environment, optional streamed stdout.
  * @returns {Promise<{code:number|null, stdout:Buffer, stderr:string}>}
  */
-export function defaultRunGit(args, { env, signal, onStdout, maxStdout = 1 << 20 }) {
-  return new Promise((resolve, reject) => {
-    let child;
-    try {
-      child = spawn('git', args, { env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
-    } catch (err) {
-      reject(err);
-      return;
-    }
-    const out = [];
-    let outLen = 0;
-    let err = '';
-    let settled = false;
-    const finish = (fn) => {
-      if (!settled) {
-        settled = true;
-        fn();
-      }
-    };
-    child.stdout.on('data', (c) => {
-      if (onStdout) {
-        onStdout(c);
-        return;
-      }
-      outLen += c.length;
-      if (outLen > maxStdout) {
-        child.kill();
-        finish(() => reject(Object.assign(new Error('git output too large'), { code: 'TOO_LARGE' })));
-        return;
-      }
-      out.push(c);
-    });
-    child.stderr.on('data', (c) => {
-      if (err.length < 16384) err += c.toString('utf8');
-    });
-    child.on('error', (e) => finish(() => reject(e)));
-    child.on('close', (code) => finish(() => resolve({ code, stdout: Buffer.concat(out), stderr: err })));
+export async function defaultRunGit(args, { env, signal, onStdout, maxStdout = 1 << 20 }) {
+  const child = spawn('git', args, { env, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], signal });
+  const out = [];
+  let outLen = 0;
+  let stderr = '';
+  let failure;
+  const closed = new Promise((resolve) => {
+    child.on('error', (err) => { failure ??= err; });
+    child.once('close', resolve);
   });
+  child.stderr.on('data', (c) => {
+    if (stderr.length < 16384) stderr += c.toString('utf8');
+  });
+  try {
+    for await (const chunk of child.stdout) {
+      if (onStdout) {
+        await onStdout(chunk);
+      } else {
+        outLen += chunk.length;
+        if (outLen > maxStdout) fail('TOO_LARGE', 'git output too large');
+        out.push(chunk);
+      }
+    }
+  } catch (err) {
+    failure ??= err;
+    child.kill();
+  }
+  const code = await closed;
+  if (failure) throw failure;
+  return { code, stdout: Buffer.concat(out), stderr };
 }
 
 /** Hardened config applied to every git invocation (command-line config wins over files). */
@@ -199,27 +193,24 @@ export async function gitFile({ source, ref, path, token, ctx, limits, tmpFile, 
   if (!Number.isSafeInteger(size)) fail('BAD_RESPONSE', 'invalid blob size');
   if (size > limits.maxBytes) fail('TOO_LARGE', `${path} is ${size} bytes, limit is ${limits.maxBytes}`);
 
-  // Stream the blob through an async queue into the staging file.
-  const queue = [];
-  let wake = null;
-  let done = false;
-  const pump = (async function* () {
-    while (true) {
-      if (queue.length) yield queue.shift();
-      else if (done) return;
-      else await new Promise((r) => (wake = r));
-    }
-  })();
-  const push = (c) => {
-    queue.push(c);
-    wake?.();
-    wake = null;
+  const stream = new PassThrough();
+  const controller = new AbortController();
+  const signal = AbortSignal.any([ctx.signal, controller.signal]);
+  const onStdout = (chunk) => {
+    if (!stream.write(chunk)) return once(stream, 'drain', { signal });
   };
-  const catFile = git(['--git-dir', gitDir, 'cat-file', 'blob', blob], { onStdout: push }).finally(() => {
-    done = true;
-    wake?.();
-  });
-  const [digest] = await Promise.all([streamToFile(pump, tmpFile, { maxBytes: limits.maxBytes, expectedSize: size }), catFile]);
+  const catFile = git(['--git-dir', gitDir, 'cat-file', 'blob', blob], { onStdout, signal })
+    .finally(() => stream.end());
+  const writing = streamToFile(stream, tmpFile, { maxBytes: limits.maxBytes, expectedSize: size });
+  let digest;
+  try {
+    [digest] = await Promise.all([writing, catFile]);
+  } catch (err) {
+    controller.abort();
+    stream.destroy();
+    await Promise.allSettled([writing, catFile]);
+    throw err;
+  }
   if (digest.size !== size) fail('SIZE_MISMATCH', 'blob size mismatch');
   if (digest.gitBlobSha1 !== blob) fail('BLOB_MISMATCH', 'blob content does not match its object id');
   return { commit, url: repoUrl, blob, digest };

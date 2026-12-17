@@ -44,7 +44,7 @@ test('refs: full sha or tag only', () => {
   assert.deepEqual(parseRef('A'.repeat(40)), { kind: 'sha', value: 'a'.repeat(40) });
   assert.deepEqual(parseRef('v1.2.3'), { kind: 'tag', value: 'v1.2.3' });
   assert.deepEqual(parseRef('release/2026.1'), { kind: 'tag', value: 'release/2026.1' });
-  for (const r of ['abc1234', '', '-v1', 'v1..2', 'refs/heads/main', 'HEAD', 'v1 2', 'v1~1', 'v1^', 'a:b', 'v1.lock', '.hidden', 'x/', 'v1@{0}']) {
+  for (const r of ['A'.repeat(64), 'abc1234', '', '-v1', 'v1..2', 'refs/heads/main', 'HEAD', 'v1 2', 'v1~1', 'v1^', 'a:b', 'v1.lock', '.hidden', 'x/', 'v1@{0}']) {
     assert.throws(() => parseRef(r), undefined, r);
   }
 });
@@ -75,6 +75,7 @@ test('request shape errors', async (t) => {
   const ws = await tempDir(t);
   const f = mockFetch({});
   const cases = [
+    [{ ref: 'a'.repeat(64), path: 'a' }, 'INVALID_REF'],
     [{ ref: 'v1' }, 'INVALID_REQUEST'], // neither path nor asset
     [{ ref: 'v1', path: 'a', asset: 'b' }, 'INVALID_REQUEST'],
     [{ path: 'a' }, 'INVALID_REF'],

@@ -120,3 +120,49 @@ test('git: production runner refuses non-https transport even if URL were swappe
     code: 'GIT_FETCH_FAILED',
   });
 });
+
+test('git runner waits for stdout consumers and propagates sink failures', async (t) => {
+  const { repo } = await makeRepo(t);
+  const data = Buffer.alloc(2 ** 21, 42);
+  const oid = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: repo, input: data }).toString().trim();
+  const args = ['-C', repo, 'cat-file', 'blob', oid];
+  let pending = false;
+  let bytes = 0;
+  const result = await defaultRunGit(args, {
+    env: process.env,
+    async onStdout(chunk) {
+      assert.equal(pending, false);
+      pending = true;
+      await new Promise((resolve) => setImmediate(resolve));
+      bytes += chunk.length;
+      pending = false;
+    },
+  });
+  assert.equal(result.code, 0);
+  assert.equal(bytes, data.length);
+  await assert.rejects(defaultRunGit(args, {
+    env: process.env,
+    async onStdout() { throw new Error('failed sink'); },
+  }), /failed sink/);
+});
+
+test('git aborts cat-file on staging failure and waits for shutdown', async (t) => {
+  const fixture = await makeRepo(t);
+  const workspace = await tempDir(t);
+  const run = localRunner(fixture.fileUrl);
+  let stopped = false;
+  const runGit = async (args, opts) => {
+    if (!opts.onStdout) return run(args, opts);
+    await opts.onStdout(Buffer.alloc(8192));
+    await new Promise((resolve) => opts.signal.addEventListener('abort', resolve, { once: true }));
+    await new Promise((resolve) => setImmediate(resolve));
+    stopped = true;
+    return { code: 1, stderr: 'aborted' };
+  };
+  await assert.rejects(fetchArtifact(
+    { config, workspace, source: 'pol', ref: 'v1.0', path: 'big.bin' },
+    { runGit, limits: { maxBytes: 4096, timeoutMs: 10000 } },
+  ), { code: 'TOO_LARGE' });
+  assert.equal(stopped, true);
+  assert.deepEqual(await readdir(join(workspace, 'staging')), []);
+});

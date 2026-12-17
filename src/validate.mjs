@@ -89,6 +89,7 @@ export function resolveSource(config, alias) {
 export function parseRef(ref) {
   if (typeof ref !== 'string' || ref.length === 0) fail('INVALID_REF', 'ref is required');
   const lower = ref.toLowerCase();
+  if (SHA256_HEX.test(lower)) fail('INVALID_REF', '64-hex commit refs are unsupported; use a 40-hex SHA or tag');
   if (SHA1_HEX.test(lower)) return { kind: 'sha', value: lower };
   if (/^[0-9a-f]{4,39}$/i.test(ref)) fail('INVALID_REF', 'abbreviated commit SHAs are not accepted; use the full 40-character SHA');
   const ok =

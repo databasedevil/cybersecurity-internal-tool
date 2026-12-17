@@ -1,6 +1,7 @@
 // Secure artifact fetcher: allowlisted sources, pinned refs, checksums, isolated staging, manifest.
 import { randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { constants } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { downloadToFile } from './http.mjs';
@@ -90,22 +91,53 @@ function stagingId(now) {
   return `${ts}-${randomUUID()}`;
 }
 
-async function appendManifest(root, entry) {
-  const file = join(root, 'manifest.jsonl');
-  try {
-    const st = await lstat(file);
-    if (!st.isFile()) fail('INVALID_WORKSPACE', 'manifest.jsonl must be a regular file');
-  } catch (err) {
-    if (err?.code !== 'ENOENT') throw err;
+function checkSecrets(entry, token) {
+  if (!token) return;
+  const variants = [token, encodeURIComponent(token), Buffer.from(token).toString('base64')];
+  const fields = [JSON.stringify(entry), ...Object.values(entry).filter((v) => typeof v === 'string')];
+  if (fields.some((field) => variants.some((secret) => field.includes(secret)))) {
+    fail('INVALID_REQUEST', 'refusing to record credentials in artifact metadata');
   }
-  const flags = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0);
-  const fh = await open(file, flags, 0o600);
+}
+
+async function appendManifest(root, entry, signal) {
+  const file = join(root, 'manifest.jsonl');
+  const lock = file + '.lock';
+  // Serialize cooperating processes. Never truncate a shared file to undo a failed append.
+  for (;;) {
+    signal.throwIfAborted();
+    try {
+      await mkdir(lock, { mode: 0o700 });
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      await delay(20, undefined, { signal });
+    }
+  }
+  const pending = join(lock, 'manifest.jsonl');
   try {
-    // One write call per line so concurrent appenders do not interleave partial lines.
-    await fh.write(`${JSON.stringify(entry)}\n`);
-    await fh.sync();
+    const st = await lstat(file).catch((err) => {
+      if (err.code !== 'ENOENT') throw err;
+    });
+    if (st && !st.isFile()) fail('INVALID_WORKSPACE', 'manifest.jsonl must be a regular file');
+    if (st) await copyFile(file, pending, constants.COPYFILE_EXCL);
+    const fh = await open(pending, 'a', 0o600);
+    try {
+      const line = Buffer.from(JSON.stringify(entry) + '\n');
+      for (let offset = 0; offset < line.length;) {
+        const { bytesWritten } = await fh.write(line, offset, line.length - offset);
+        if (!bytesWritten) fail('MANIFEST_WRITE_FAILED', 'manifest write made no progress');
+        offset += bytesWritten;
+      }
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    signal.throwIfAborted();
+    await rename(pending, file);
   } finally {
-    await fh.close();
+    // A cleanup error after publication must never cause removal of the recorded artifact.
+    await rm(lock, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
   }
 }
 
@@ -130,13 +162,12 @@ export async function fetchArtifact(params, options = {}) {
 async function fetchArtifactInner(params, options) {
   const limits = resolveLimits(options.limits);
   const p = plan(params);
+  checkSecrets({ source: p.src.alias, path: p.path, asset: p.asset, ref: p.ref?.value, localName: p.localName }, p.tok);
   const { root, staging } = await prepareWorkspace(params.workspace);
   const now = options.now ?? (() => new Date());
   const id = stagingId(now());
   const dir = join(staging, id);
-  await mkdir(dir); // non-recursive: fails if it somehow exists
   const workDir = join(dir, '.work');
-  await mkdir(workDir);
   const tmpFile = join(workDir, 'download.partial');
 
   const signal = AbortSignal.timeout(limits.timeoutMs);
@@ -150,7 +181,9 @@ async function fetchArtifactInner(params, options) {
   };
   const args = { source: p.src, ref: p.ref, path: p.path, asset: p.asset, sha256: p.sha256, token: p.tok, ctx, limits, tmpFile, workDir };
 
+  await mkdir(dir);
   try {
+    await mkdir(workDir);
     let result;
     if (p.mode === 'raw') {
       ctx.allowedHosts = new Set([p.src.url.host.toLowerCase(), ...p.src.redirectHosts]);
@@ -174,9 +207,6 @@ async function fetchArtifactInner(params, options) {
 
     const finalPath = join(dir, p.localName);
     if (!finalPath.startsWith(dir + sep)) fail('INVALID_PATH', 'local path escaped staging directory');
-    await rename(tmpFile, finalPath);
-    await chmod(finalPath, 0o444); // read-only, never executable
-    await rm(workDir, { recursive: true, force: true });
 
     const entry = {
       schema: MANIFEST_SCHEMA,
@@ -184,7 +214,7 @@ async function fetchArtifactInner(params, options) {
       fetchedAt: now().toISOString(),
       source: p.src.alias,
       type: p.src.type,
-      url: redactUrl(result.url),
+      url: redactUrl(result.url).split(/[?#]/, 1)[0],
       ref: p.ref?.value ?? null,
       commit: result.commit ?? null,
       path: p.path ?? null,
@@ -195,7 +225,11 @@ async function fetchArtifactInner(params, options) {
       size: digest.size,
       localPath: relative(root, finalPath).split(sep).join('/'),
     };
-    await appendManifest(root, entry);
+    checkSecrets(entry, p.tok);
+    await rename(tmpFile, finalPath);
+    await chmod(finalPath, 0o444);
+    await rm(workDir, { recursive: true, force: true });
+    await appendManifest(root, entry, signal);
     return entry;
   } catch (err) {
     await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
