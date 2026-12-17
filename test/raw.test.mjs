@@ -94,12 +94,54 @@ test('raw: refuses https -> http downgrade redirect', async (t) => {
 
 test('raw: redirect loop is bounded', async (t) => {
   const ws = await tempDir(t);
-  const f = mockFetch({ [URL_]: redirect(URL_) });
+  const cdn = 'https://cdn.example.test/loop';
+  const f = mockFetch({ [URL_]: redirect(cdn), [cdn]: redirect(cdn) });
   await assert.rejects(
-    fetchArtifact({ config: config(), workspace: ws, source: 'files', sha256: sha256(DATA) }, { fetch: f, limits: { maxRedirects: 3 } }),
+    fetchArtifact(
+      { config: config({ redirectHosts: ['cdn.example.test'] }), workspace: ws, source: 'files', sha256: sha256(DATA) },
+      { fetch: f, limits: { maxRedirects: 3 } },
+    ),
     { code: 'TOO_MANY_REDIRECTS' },
   );
   assert.equal(f.calls.length, 4);
+});
+
+test('raw: same-host path pivots and port changes are refused', async (t) => {
+  const ws = await tempDir(t);
+  for (const [target, code] of [
+    ['https://files.example.test/other/evil.tar.gz', 'REDIRECT_NOT_ALLOWED'],
+    [URL_, 'REDIRECT_NOT_ALLOWED'],
+    ['https://files.example.test:8443/dl/tool-1.2.tar.gz', 'HOST_NOT_ALLOWED'],
+    ['https://cdn.example.test:444/blob', 'HOST_NOT_ALLOWED'],
+  ]) {
+    const f = mockFetch({ [URL_]: redirect(target) });
+    await assert.rejects(
+      fetchArtifact({ config: config({ redirectHosts: ['cdn.example.test'] }), workspace: ws, source: 'files', sha256: sha256(DATA), token: 'tok-x1' }, { fetch: f }),
+      { code },
+      target,
+    );
+    assert.equal(f.calls.length, 1);
+  }
+  // A trusted CDN cannot bounce back to the source host (pivot) either.
+  const cdn = 'https://cdn.example.test/b';
+  const f = mockFetch({ [URL_]: redirect(cdn), [cdn]: redirect('https://files.example.test/other') });
+  await assert.rejects(
+    fetchArtifact({ config: config({ redirectHosts: ['cdn.example.test'] }), workspace: ws, source: 'files', sha256: sha256(DATA), token: 'tok-x1' }, { fetch: f }),
+    { code: 'REDIRECT_NOT_ALLOWED' },
+  );
+  assert.ok(f.calls.slice(1).every((c) => c.headers.authorization === undefined));
+});
+
+test('raw: a fetch implementation that follows redirects itself is refused', async (t) => {
+  const ws = await tempDir(t);
+  const sneaky = async () => {
+    const res = new Response(DATA, { status: 200 });
+    Object.defineProperty(res, 'redirected', { value: true });
+    return res;
+  };
+  await assert.rejects(fetchArtifact({ config: config(), workspace: ws, source: 'files', sha256: sha256(DATA) }, { fetch: sneaky }), {
+    code: 'UNEXPECTED_REDIRECT',
+  });
 });
 
 test('raw: oversized body is aborted (declared and streamed)', async (t) => {
