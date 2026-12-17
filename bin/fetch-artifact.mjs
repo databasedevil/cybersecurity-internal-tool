@@ -199,7 +199,6 @@ export async function runCli(argv, io = {}) {
     });
 
     token = resolveTokenFromEnv({
-      sourceType: sourceConfig.type,
       tokenEnv: args.tokenEnv,
       env,
     });

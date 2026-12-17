@@ -11,6 +11,6 @@
     "fetch-artifact": "./bin/fetch-artifact.mjs"
   },
   "scripts": {
-    "test": "node --test cli-test/*.test.mjs"
+    "test": "node --test"
   }
 }

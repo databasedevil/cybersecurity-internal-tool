@@ -62,7 +62,7 @@ describe('parseCliArgs', () => {
     assert.throws(() => parseCliArgs(['--bogus']), CliError);
     assert.throws(
       () => parseCliArgs(['--config', 'a.json', '--source', 's', '--token', 'secret']),
-      (err) => err instanceof CliError && /environment variables/i.test(err.message)
+      (err) => err instanceof CliError && /--token-env/.test(err.message)
     );
     assert.throws(() => parseCliArgs(['--config', 'a.json', '--source', 's', 'extra-arg']), CliError);
     assert.throws(
@@ -152,6 +152,18 @@ describe('validateConfig', () => {
           sources: { bad: { type: 'raw', url: 'https://example.invalid/dir/' } },
         }),
       /exact HTTPS file/
+    );
+
+    const malformedUrl = 'not-a-valid-url-with-secret-value';
+    assert.throws(
+      () =>
+        validateConfig({
+          sources: { bad: { type: 'raw', url: malformedUrl } },
+        }),
+      (err) =>
+        err instanceof CliError &&
+        /malformed URL/i.test(err.message) &&
+        !err.message.includes(malformedUrl)
     );
   });
 });
@@ -331,21 +343,29 @@ describe('validateSourceRequest', () => {
 });
 
 describe('resolveTokenFromEnv & redactSecret', () => {
-  it('scopes provider tokens and avoids cross-provider leakage', () => {
-    const env = { GITHUB_TOKEN: 'gh-secret', GITLAB_TOKEN: 'gl-secret' };
-    assert.equal(resolveTokenFromEnv({ sourceType: 'github', env }), 'gh-secret');
-    assert.equal(resolveTokenFromEnv({ sourceType: 'gitlab', env }), 'gl-secret');
-    assert.equal(resolveTokenFromEnv({ sourceType: 'raw', env }), undefined);
-    assert.equal(resolveTokenFromEnv({ sourceType: 'git', env }), undefined);
+  it('ignores ambient environment variables unless --token-env is explicitly provided', () => {
+    const env = {
+      ARTIFACT_TOKEN: 'generic-secret',
+      GITHUB_TOKEN: 'gh-secret',
+      GH_TOKEN: 'gh-short-secret',
+      GITLAB_TOKEN: 'gl-secret',
+      GL_TOKEN: 'gl-short-secret',
+    };
+    assert.equal(resolveTokenFromEnv({ env }), undefined);
+    assert.equal(resolveTokenFromEnv({ tokenEnv: undefined, env }), undefined);
   });
 
-  it('prefers ARTIFACT_TOKEN and validates explicit --token-env', () => {
-    const env = { ARTIFACT_TOKEN: 'generic-secret', GITHUB_TOKEN: 'gh-secret', CUSTOM: 'c-secret' };
-    assert.equal(resolveTokenFromEnv({ sourceType: 'github', env }), 'generic-secret');
-    assert.equal(resolveTokenFromEnv({ sourceType: 'raw', tokenEnv: 'CUSTOM', env }), 'c-secret');
+  it('resolves and validates explicit --token-env only', () => {
+    const env = { ARTIFACT_TOKEN: 'generic-secret', GITHUB_TOKEN: 'gh-secret', CUSTOM: '  c-secret  ' };
+    assert.equal(resolveTokenFromEnv({ tokenEnv: 'CUSTOM', env }), 'c-secret');
+    assert.equal(resolveTokenFromEnv({ tokenEnv: 'GITHUB_TOKEN', env }), 'gh-secret');
     assert.throws(
-      () => resolveTokenFromEnv({ sourceType: 'raw', tokenEnv: 'MISSING_VAR', env }),
+      () => resolveTokenFromEnv({ tokenEnv: 'MISSING_VAR', env }),
       /unset or empty/
+    );
+    assert.throws(
+      () => resolveTokenFromEnv({ tokenEnv: '123BAD', env }),
+      /Invalid environment variable name/
     );
   });
 

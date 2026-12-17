@@ -68,17 +68,14 @@ See [`sources.example.json`](sources.example.json) for an inert example configur
 - **HTTPS only:** Every `url` must use `https://` and must not include embedded credentials (`https://user:pass@...`) or `#` fragments.
 - **No secrets in config or CLI arguments:** Secret keys (`token`, `secret`, `password`, `apiKey`, `headers`, etc.) are rejected in config files, and `--token` is rejected on the command line so secrets do not leak through shell history or process lists.
 
-## Private API Tokens (Environment Variables Only)
+## Private API Tokens (`--token-env` Only)
 
-Tokens are optional and read **exclusively from environment variables**:
+Tokens are optional and read **exclusively when `--token-env <VAR>` is explicitly passed**:
 
-1. If `--token-env <VAR>` is specified, the CLI reads `process.env[VAR]` and fails if that variable is unset or empty.
-2. Otherwise, the CLI checks:
-   - `ARTIFACT_TOKEN` (any source type)
-   - `GITHUB_TOKEN` or `GH_TOKEN` (only when the selected source `type` is `github`)
-   - `GITLAB_TOKEN` or `GL_TOKEN` (only when the selected source `type` is `gitlab`)
+- If `--token-env <VAR>` is specified, the CLI reads `process.env[VAR]` and fails if that variable is unset or empty.
+- If `--token-env` is omitted, no token is passed (`token` is `undefined`). Ambient environment variables (such as `GITHUB_TOKEN`, `GH_TOKEN`, `GITLAB_TOKEN`, `GL_TOKEN`, or `ARTIFACT_TOKEN`) are **never** read automatically, preventing credentials from being forwarded to unrelated or self-hosted endpoints.
 
-Provider-scoped defaults prevent leaking a GitHub token to GitLab/raw/git endpoints or vice versa. Error messages and stdout responses are checked/redacted against the active token before output.
+Error messages and stdout responses are checked/redacted against the active token before output.
 
 ## Workspace Layout
 
@@ -128,7 +125,7 @@ node bin/fetch-artifact.mjs -c sources.example.json -s example-git -p policies/b
 
 ## Testing
 
-Run the offline CLI test suite (uses Node's built-in `node --test` runner; no network access or repository backend stub required):
+Run the test suite using Node's built-in `node --test` runner (discovers tests across the repository, including the offline CLI tests in `cli-test/`):
 
 ```sh
 npm test

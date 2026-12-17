@@ -34,16 +34,17 @@ async function runNode(scriptPath, args, options = {}) {
   }
 }
 
-describe('CLI lazy backend loading against repository (no src/fetch.mjs stub)', () => {
-  it('prints help and exits 0 without backend present', async () => {
+describe('CLI lazy backend loading', () => {
+  it('prints help and exits 0 without loading backend', async () => {
     const res = await runNode(REPO_CLI, ['--help']);
     assert.equal(res.code, 0);
     assert.match(res.stdout, /Usage:/);
     assert.match(res.stdout, /fetch-artifact/);
+    assert.doesNotMatch(res.stdout, /ARTIFACT_TOKEN|GITHUB_TOKEN|GITLAB_TOKEN/);
     assert.equal(res.stderr, '');
   });
 
-  it('prints version and exits 0 without backend present', async () => {
+  it('prints version and exits 0 without loading backend', async () => {
     const res = await runNode(REPO_CLI, ['-v']);
     assert.equal(res.code, 0);
     assert.match(res.stdout, /^fetch-artifact v\d+\.\d+\.\d+/);
@@ -56,23 +57,33 @@ describe('CLI lazy backend loading against repository (no src/fetch.mjs stub)', 
     assert.match(res.stderr, /Missing required '--sha256/);
   });
 
-  it('reports missing ../src/fetch.mjs clearly when request is valid', async () => {
-    const tmpWs = mkdtempSync(path.join(os.tmpdir(), 'cli-no-backend-'));
+  it('reports missing ../src/fetch.mjs clearly in an isolated copy of bin and package', async () => {
+    const tmpNoBackend = mkdtempSync(path.join(os.tmpdir(), 'cli-no-backend-'));
     try {
-      const res = await runNode(REPO_CLI, [
-        '--config',
-        'sources.example.json',
-        '--source',
-        'example-raw',
-        '--sha256',
-        SAMPLE_SHA256,
-        '--workspace',
-        tmpWs,
-      ]);
+      cpSync(path.join(REPO_ROOT, 'bin'), path.join(tmpNoBackend, 'bin'), { recursive: true });
+      cpSync(path.join(REPO_ROOT, 'package.json'), path.join(tmpNoBackend, 'package.json'));
+      cpSync(path.join(REPO_ROOT, 'sources.example.json'), path.join(tmpNoBackend, 'sources.example.json'));
+
+      const isolatedCli = path.join(tmpNoBackend, 'bin', 'fetch-artifact.mjs');
+      const tmpWs = path.join(tmpNoBackend, 'ws');
+      const res = await runNode(
+        isolatedCli,
+        [
+          '--config',
+          'sources.example.json',
+          '--source',
+          'example-raw',
+          '--sha256',
+          SAMPLE_SHA256,
+          '--workspace',
+          tmpWs,
+        ],
+        { cwd: tmpNoBackend }
+      );
       assert.equal(res.code, 1);
       assert.match(res.stderr, /Backend module '\.\.\/src\/fetch\.mjs' could not be found/);
     } finally {
-      rmSync(tmpWs, { recursive: true, force: true });
+      rmSync(tmpNoBackend, { recursive: true, force: true });
     }
   });
 });
@@ -125,11 +136,18 @@ describe('CLI end-to-end execution with isolated temporary mock backend', () => 
     }
   });
 
-  it('passes exact arguments for github, gitlab, raw, and git and prepares workspace/staging', async () => {
+  it('passes exact arguments for github, gitlab, raw, and git and requires explicit --token-env for credentials', async () => {
     const ws = path.join(tmpRoot, 'ws-main');
-    const cleanEnv = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, GITHUB_TOKEN: 'gh-secret-12345' };
+    const ambientEnv = {
+      PATH: process.env.PATH,
+      SYSTEMROOT: process.env.SYSTEMROOT,
+      ARTIFACT_TOKEN: 'ambient-artifact-secret',
+      GITHUB_TOKEN: 'gh-secret-12345',
+      GITLAB_TOKEN: 'gl-secret-12345',
+    };
 
-    const ghRes = await runNode(
+    // Without --token-env, ambient tokens must NOT be forwarded
+    const ghNoTokRes = await runNode(
       tmpCli,
       [
         '-c',
@@ -143,23 +161,47 @@ describe('CLI end-to-end execution with isolated temporary mock backend', () => 
         '-r',
         'v1.2.3',
       ],
-      { cwd: tmpRoot, env: cleanEnv }
+      { cwd: tmpRoot, env: ambientEnv }
     );
-    assert.equal(ghRes.code, 0, ghRes.stderr);
-    const ghEntry = JSON.parse(ghRes.stdout);
-    assert.equal(ghEntry.source, 'example-github');
-    assert.equal(ghEntry.type, 'github');
-    assert.equal(ghEntry.workspace, ws);
-    assert.equal(ghEntry.path, 'rules/default.yaml');
-    assert.equal(ghEntry.ref, 'v1.2.3');
-    assert.equal(ghEntry.hasToken, true);
+    assert.equal(ghNoTokRes.code, 0, ghNoTokRes.stderr);
+    const ghNoTokEntry = JSON.parse(ghNoTokRes.stdout);
+    assert.equal(ghNoTokEntry.source, 'example-github');
+    assert.equal(ghNoTokEntry.type, 'github');
+    assert.equal(ghNoTokEntry.workspace, ws);
+    assert.equal(ghNoTokEntry.path, 'rules/default.yaml');
+    assert.equal(ghNoTokEntry.ref, 'v1.2.3');
+    assert.equal(ghNoTokEntry.hasToken, false);
     assert.equal(existsSync(path.join(ws, 'staging')), true);
 
-    // Ensure GITHUB_TOKEN does not leak to raw source
+    // Explicit --token-env passes the requested env var
+    const ghTokRes = await runNode(
+      tmpCli,
+      [
+        '-c',
+        'sources.example.json',
+        '-w',
+        ws,
+        '-s',
+        'example-github',
+        '-p',
+        'rules/default.yaml',
+        '-r',
+        'v1.2.3',
+        '--token-env',
+        'GITHUB_TOKEN',
+      ],
+      { cwd: tmpRoot, env: ambientEnv }
+    );
+    assert.equal(ghTokRes.code, 0, ghTokRes.stderr);
+    const ghTokEntry = JSON.parse(ghTokRes.stdout);
+    assert.equal(ghTokEntry.hasToken, true);
+    assert.equal(ghTokEntry.tokenLength, 'gh-secret-12345'.length);
+
+    // Raw source without --token-env receives no token even with ambient env vars set
     const rawRes = await runNode(
       tmpCli,
       ['-c', 'sources.example.json', '-w', ws, '-s', 'example-raw', '--sha256', SAMPLE_SHA256],
-      { cwd: tmpRoot, env: cleanEnv }
+      { cwd: tmpRoot, env: ambientEnv }
     );
     assert.equal(rawRes.code, 0, rawRes.stderr);
     const rawEntry = JSON.parse(rawRes.stdout);
@@ -186,7 +228,7 @@ describe('CLI end-to-end execution with isolated temporary mock backend', () => 
         '--token-env',
         'CUSTOM_GL_TOK',
       ],
-      { cwd: tmpRoot, env: { ...cleanEnv, CUSTOM_GL_TOK: 'gl-custom-secret' } }
+      { cwd: tmpRoot, env: { ...ambientEnv, CUSTOM_GL_TOK: 'gl-custom-secret' } }
     );
     assert.equal(glRes.code, 0, glRes.stderr);
     const glEntry = JSON.parse(glRes.stdout);
@@ -194,11 +236,11 @@ describe('CLI end-to-end execution with isolated temporary mock backend', () => 
     assert.equal(glEntry.sha256, SAMPLE_SHA256);
     assert.equal(glEntry.hasToken, true);
 
-    // Test git source
+    // Test git source without --token-env
     const gitRes = await runNode(
       tmpCli,
       ['-c', 'sources.example.json', '-w', ws, '-s', 'example-git', '-p', 'baselines/cis.json', '-r', 'v3.0.0'],
-      { cwd: tmpRoot, env: cleanEnv }
+      { cwd: tmpRoot, env: ambientEnv }
     );
     assert.equal(gitRes.code, 0, gitRes.stderr);
     const gitEntry = JSON.parse(gitRes.stdout);
@@ -210,7 +252,7 @@ describe('CLI end-to-end execution with isolated temporary mock backend', () => 
   it('redacts tokens in error output and refuses to print leaked tokens from backend responses', async () => {
     const ws = path.join(tmpRoot, 'ws-leak');
     const secret = 'very-sensitive-token-9876';
-    const env = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, GITHUB_TOKEN: secret };
+    const env = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, CUSTOM_API_TOKEN: secret };
 
     const errRes = await runNode(
       tmpCli,
@@ -225,6 +267,8 @@ describe('CLI end-to-end execution with isolated temporary mock backend', () => 
         'trigger-error-leak',
         '-r',
         'v1.0.0',
+        '--token-env',
+        'CUSTOM_API_TOKEN',
       ],
       { cwd: tmpRoot, env }
     );
@@ -245,6 +289,8 @@ describe('CLI end-to-end execution with isolated temporary mock backend', () => 
         'trigger-return-leak',
         '-r',
         'v1.0.0',
+        '--token-env',
+        'CUSTOM_API_TOKEN',
       ],
       { cwd: tmpRoot, env }
     );

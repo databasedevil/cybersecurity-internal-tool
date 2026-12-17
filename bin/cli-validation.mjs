@@ -64,9 +64,8 @@ Source type rules:
 
 Security notes:
   - Only pass reviewed, trusted configuration files to --config.
-  - Tokens are read from environment variables only (never via CLI flags or config files).
-    Default env vars checked when --token-env is omitted:
-      ARTIFACT_TOKEN (any type), GITHUB_TOKEN / GH_TOKEN (github), GITLAB_TOKEN / GL_TOKEN (gitlab).
+  - Tokens are read only when --token-env <var> is explicitly passed (never via CLI flags,
+    config files, or automatic ambient environment variable fallbacks).
 `;
 
 /**
@@ -113,7 +112,7 @@ export function parseCliArgs(argv) {
     if (err && typeof err === 'object' && 'code' in err) {
       if (err.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION' && String(err.message).includes('--token')) {
         throw new CliError(
-          "Unknown option '--token'. Private API tokens must only be supplied via environment variables (e.g. --token-env <VAR> or ARTIFACT_TOKEN).",
+          "Unknown option '--token'. Private API tokens must only be supplied via environment variables using '--token-env <VAR>'.",
           { showUsageHint: true }
         );
       }
@@ -261,7 +260,7 @@ function validateSourceUrl(alias, type, rawUrl) {
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new CliError(`Invalid config: source '${alias}' has malformed URL '${rawUrl}'.`);
+    throw new CliError(`Invalid config: source '${alias}' has a malformed URL.`);
   }
 
   if (parsed.protocol !== 'https:') {
@@ -510,46 +509,32 @@ export function validateSourceRequest({ source, sourceConfig, ref, path, asset, 
 }
 
 /**
- * Resolves an optional private API token strictly from environment variables.
- * Never reads tokens from CLI args or config files, and scopes provider defaults
- * to prevent cross-provider token leakage.
+ * Resolves an optional private API token strictly from the environment variable
+ * named by `--token-env`. Never falls back to ambient environment variables,
+ * CLI args, or config files so secrets cannot be forwarded to unrelated hosts.
  * @param {{
- *   sourceType: 'github'|'gitlab'|'raw'|'git',
  *   tokenEnv?: string,
  *   env?: NodeJS.ProcessEnv,
  * }} input
  * @returns {string | undefined}
  */
-export function resolveTokenFromEnv({ sourceType, tokenEnv, env = process.env }) {
-  if (tokenEnv !== undefined) {
-    if (!ENV_NAME_PATTERN.test(tokenEnv)) {
-      throw new CliError(`Invalid environment variable name '${tokenEnv}'.`);
-    }
-    const raw = env[tokenEnv];
-    if (typeof raw !== 'string' || raw.trim().length === 0) {
-      throw new CliError(
-        `Environment variable '${tokenEnv}' specified by '--token-env' is unset or empty.`
-      );
-    }
-    return raw.trim();
+export function resolveTokenFromEnv({ tokenEnv, env = process.env }) {
+  if (tokenEnv === undefined) {
+    return undefined;
   }
 
-  /** @type {string[]} */
-  const candidates = ['ARTIFACT_TOKEN'];
-  if (sourceType === 'github') {
-    candidates.push('GITHUB_TOKEN', 'GH_TOKEN');
-  } else if (sourceType === 'gitlab') {
-    candidates.push('GITLAB_TOKEN', 'GL_TOKEN');
+  if (!ENV_NAME_PATTERN.test(tokenEnv)) {
+    throw new CliError(`Invalid environment variable name '${tokenEnv}'.`);
   }
 
-  for (const name of candidates) {
-    const val = env[name];
-    if (typeof val === 'string' && val.trim().length > 0) {
-      return val.trim();
-    }
+  const raw = env[tokenEnv];
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    throw new CliError(
+      `Environment variable '${tokenEnv}' specified by '--token-env' is unset or empty.`
+    );
   }
 
-  return undefined;
+  return raw.trim();
 }
 
 /**
