@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +17,15 @@ import {
 const MIN_NODE_MAJOR = 22;
 
 /**
+ * Optional environment variable holding the SHA-256 (lowercase hex) of the exact config file bytes a
+ * caller reviewed, e.g. when the desktop GUI listed the sources. When set, the CLI refuses a config whose
+ * bytes differ, so an alias cannot silently point at another destination between review and fetch.
+ * When unset, the CLI behaves exactly as without it.
+ */
+export const EXPECTED_CONFIG_SHA256_ENV = 'FETCHER_EXPECTED_CONFIG_SHA256';
+const CONFIG_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+
+/**
  * Reads CLI version from package.json without static JSON import assertions.
  * @returns {string}
  */
@@ -27,11 +37,32 @@ function readPackageVersion() {
 }
 
 /**
- * Loads and validates the trusted JSON configuration file.
+ * Reads the optional expected config digest from the environment.
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {string | undefined}
+ */
+function readExpectedConfigDigest(env) {
+  const value = env[EXPECTED_CONFIG_SHA256_ENV];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string' || !CONFIG_DIGEST_PATTERN.test(value)) {
+    throw new CliError(
+      `Environment variable ${EXPECTED_CONFIG_SHA256_ENV} must be a 64-character lowercase hex SHA-256 digest.`,
+      { exitCode: 2 }
+    );
+  }
+  return value;
+}
+
+/**
+ * Loads and validates the trusted JSON configuration file. The file is read exactly once; when
+ * `expectedSha256` is given, the SHA-256 of those same bytes must match before they are parsed.
  * @param {string} configPath
  * @param {string} cwd
+ * @param {string} [expectedSha256]
  */
-function loadTrustedConfig(configPath, cwd) {
+function loadTrustedConfig(configPath, cwd, expectedSha256) {
   const resolvedPath = path.resolve(cwd, configPath);
   let stats;
   try {
@@ -47,14 +78,28 @@ function loadTrustedConfig(configPath, cwd) {
     throw new CliError(`Config path '${resolvedPath}' is not a regular file.`, { exitCode: 1 });
   }
 
-  let rawText;
+  let rawBytes;
   try {
-    rawText = readFileSync(resolvedPath, 'utf8');
+    rawBytes = readFileSync(resolvedPath);
   } catch (err) {
     throw new CliError(`Failed to read config file '${resolvedPath}': ${err instanceof Error ? err.message : String(err)}`, {
       exitCode: 1,
     });
   }
+
+  // The digest is taken over the very bytes parsed below: the file is never read a second time.
+  if (expectedSha256 !== undefined) {
+    const actual = createHash('sha256').update(rawBytes).digest('hex');
+    if (actual !== expectedSha256) {
+      throw new CliError(
+        `Config file '${resolvedPath}' changed since its sources were listed (SHA-256 mismatch). ` +
+          'Reload the sources, review them, and fetch again.',
+        { exitCode: 2 }
+      );
+    }
+  }
+
+  const rawText = rawBytes.toString('utf8');
 
   let parsed;
   try {
@@ -179,7 +224,8 @@ export async function runCli(argv, io = {}) {
       return 0;
     }
 
-    const config = loadTrustedConfig(args.configPath, cwd);
+    const expectedConfigSha256 = readExpectedConfigDigest(env);
+    const config = loadTrustedConfig(args.configPath, cwd, expectedConfigSha256);
     const sourceConfig = Object.hasOwn(config.sources, args.source) ? config.sources[args.source] : undefined;
     if (!sourceConfig) {
       const available = Object.keys(config.sources).join(', ');

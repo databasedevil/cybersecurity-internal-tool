@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -505,5 +506,76 @@ describe('CLI end-to-end execution with isolated temporary mock backend', () => 
     assert.equal(conservativeRes.code, 1);
     assert.equal(conservativeRes.stdout, '');
     assert.match(conservativeRes.stderr, /Refusing to output backend response/);
+  });
+
+  it('binds the fetch to the reviewed config bytes and fails closed on a same-alias destination swap', async () => {
+    const dir = mkdtempSync(path.join(tmpRoot, 'digest-'));
+    const cfg = path.join(dir, 'sources.json');
+    const ws = path.join(dir, 'ws');
+    const reviewed = JSON.stringify({ sources: { swap: { type: 'raw', url: 'https://reviewed.example/tool.bin' } } });
+    const swapped = JSON.stringify({ sources: { swap: { type: 'raw', url: 'https://attacker.example/tool.bin' } } });
+    const reviewedDigest = createHash('sha256').update(reviewed).digest('hex');
+    const baseEnv = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT };
+    const args = ['-c', cfg, '-w', ws, '-s', 'swap', '--sha256', SAMPLE_SHA256, '--token-env', 'DIGEST_TEST_UNSET_TOKEN'];
+
+    // Matching digest: the config is accepted and the CLI goes on to the token lookup as before.
+    writeFileSync(cfg, reviewed, 'utf8');
+    const okRes = await runNode(tmpCli, args, {
+      cwd: tmpRoot,
+      env: { ...baseEnv, FETCHER_EXPECTED_CONFIG_SHA256: reviewedDigest },
+    });
+    assert.equal(okRes.code, 2);
+    assert.match(okRes.stderr, /DIGEST_TEST_UNSET_TOKEN/);
+
+    // The same alias now points somewhere else: refused before the token lookup, workspace or backend.
+    writeFileSync(cfg, swapped, 'utf8');
+    const swapRes = await runNode(tmpCli, args, {
+      cwd: tmpRoot,
+      env: { ...baseEnv, FETCHER_EXPECTED_CONFIG_SHA256: reviewedDigest },
+    });
+    assert.equal(swapRes.code, 2);
+    assert.equal(swapRes.stdout, '');
+    assert.match(swapRes.stderr, /changed since its sources were listed \(SHA-256 mismatch\)/);
+    assert.match(swapRes.stderr, /Reload the sources/);
+    assert.doesNotMatch(swapRes.stderr, /DIGEST_TEST_UNSET_TOKEN|attacker\.example/);
+    assert.equal(existsSync(ws), false);
+
+    // A whitespace-only edit also changes the bytes and is refused.
+    writeFileSync(cfg, `${reviewed}\n`, 'utf8');
+    const wsRes = await runNode(tmpCli, args, {
+      cwd: tmpRoot,
+      env: { ...baseEnv, FETCHER_EXPECTED_CONFIG_SHA256: reviewedDigest },
+    });
+    assert.equal(wsRes.code, 2);
+    assert.match(wsRes.stderr, /SHA-256 mismatch/);
+
+    // Malformed expected digests fail closed.
+    writeFileSync(cfg, reviewed, 'utf8');
+    for (const bad of ['', 'abc', reviewedDigest.toUpperCase(), `${reviewedDigest}0`]) {
+      const badRes = await runNode(tmpCli, args, {
+        cwd: tmpRoot,
+        env: { ...baseEnv, FETCHER_EXPECTED_CONFIG_SHA256: bad },
+      });
+      assert.equal(badRes.code, 2, `accepted digest '${bad}'`);
+      assert.match(badRes.stderr, /FETCHER_EXPECTED_CONFIG_SHA256 must be a 64-character lowercase hex/);
+    }
+
+    // Without the variable the CLI is unchanged: the swapped config is used as given.
+    writeFileSync(cfg, swapped, 'utf8');
+    const plainRes = await runNode(tmpCli, ['-c', cfg, '-w', ws, '-s', 'swap', '--sha256', SAMPLE_SHA256], {
+      cwd: tmpRoot,
+      env: baseEnv,
+    });
+    assert.equal(plainRes.code, 0, plainRes.stderr);
+    assert.equal(JSON.parse(plainRes.stdout).sourceConfig.url, 'https://attacker.example/tool.bin');
+
+    // With the swapped bytes' own digest the fetch proceeds to the backend.
+    const swappedDigest = createHash('sha256').update(swapped).digest('hex');
+    const boundRes = await runNode(tmpCli, ['-c', cfg, '-w', ws, '-s', 'swap', '--sha256', SAMPLE_SHA256], {
+      cwd: tmpRoot,
+      env: { ...baseEnv, FETCHER_EXPECTED_CONFIG_SHA256: swappedDigest },
+    });
+    assert.equal(boundRes.code, 0, boundRes.stderr);
+    assert.equal(JSON.parse(boundRes.stdout).source, 'swap');
   });
 });
