@@ -402,14 +402,57 @@ mod tests {
         cleanup();
     }
 
+    /// Test-only guard: set solely by [`extracts_embedded_runtime_once_and_cleans_up`] on the child
+    /// process it spawns, so the body runs there and never in the shared test process.
+    #[cfg(feature = "standalone")]
+    const ISOLATED_CHILD_ENV: &str = "AF_RUNTIME_TEST_ISOLATED_EXTRACTION_CHILD";
+
+    /// [`cleanup`] closes the process-wide runtime for good, which would break every other test in
+    /// this process that needs [`root`] (e.g. the bridge tests). So the parent re-runs only this test
+    /// (`--exact`) in a child copy of the test binary with a private `LOCALAPPDATA`, checks that it
+    /// really ran and passed, and removes that directory afterwards.
     #[cfg(feature = "standalone")]
     #[test]
     fn extracts_embedded_runtime_once_and_cleans_up() {
+        if std::env::var_os(ISOLATED_CHILD_ENV).is_some() {
+            return isolated_extraction_body();
+        }
+        let name = format!("{}::extracts_embedded_runtime_once_and_cleans_up", module_path!());
+        // Test names omit the crate name.
+        let name = name.split_once("::").map_or(name.as_str(), |(_, rest)| rest).to_owned();
+        let base = temp_base("isolated-extraction");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(ISOLATED_CHILD_ENV, "1")
+            .env("LOCALAPPDATA", &base)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let runtime_dir = base.join("ArtifactFetcher").join("runtime");
+        let leftovers: Vec<_> = fs::read_dir(&runtime_dir)
+            .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        remove_owned(&base);
+        assert!(out.status.success(), "isolated child failed:\n{stdout}\n{stderr}");
+        assert!(
+            stdout.contains(&format!("test {name} ... ok")) && stdout.contains("test result: ok. 1 passed"),
+            "isolated child did not run exactly this test:\n{stdout}\n{stderr}"
+        );
+        assert!(leftovers.is_empty(), "child left {leftovers:?}");
+        assert!(!base.exists(), "test-owned LOCALAPPDATA not removed");
+    }
+
+    #[cfg(feature = "standalone")]
+    fn isolated_extraction_body() {
         use std::process::Command;
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        assert!(local.starts_with(std::env::temp_dir()), "child must use a test-owned LOCALAPPDATA");
         let threads: Vec<_> = (0..4).map(|_| std::thread::spawn(root)).collect();
         let roots: Vec<PathBuf> = threads.into_iter().map(|t| t.join().unwrap().unwrap()).collect();
         let r = &roots[0];
         assert!(roots.iter().all(|x| x == r), "one extraction per process");
+        assert!(r.starts_with(&local), "extracted outside the test-owned LOCALAPPDATA");
         for f in ["node.exe", "NODE-LICENSE.txt", "sources.example.json", "bin/fetch-artifact.mjs", "src/validate.mjs"] {
             assert!(r.join(f).is_file(), "{f}");
         }
